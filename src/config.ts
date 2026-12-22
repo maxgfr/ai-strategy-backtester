@@ -41,6 +41,8 @@ export type AppConfig = {
   readonly initialCapital: number
   readonly symbols: string[]
   readonly dates: DateRange[]
+  /** Risk settings of strategies that config.json does not list */
+  readonly defaults?: Partial<StrategyConfig>
   readonly strategies: Record<string, StrategyConfig>
   readonly generation: GenerationConfig
   readonly walkForward?: WalkForwardConfig
@@ -120,6 +122,7 @@ export function loadConfig(path?: string): AppConfig {
     initialCapital: raw.initialCapital,
     symbols: raw.symbols,
     dates,
+    defaults: defaults as Partial<StrategyConfig> | undefined,
     strategies,
     generation: {
       ...(raw.generation ?? defaultGeneration),

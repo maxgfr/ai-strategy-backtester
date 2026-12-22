@@ -11,15 +11,16 @@ Crypto strategy backtester using Binance historical data. Define trading strateg
 - **Per-strategy configuration** — each strategy has its own timeframes, stop loss, trailing stop, circuit breaker, and risk-per-trade settings
 - **Shorting & leverage** — strategies can short sell with configurable leverage (1x-125x)
 - **Maker/taker fee split** — separate fees for entries (maker/limit) and exits (taker/market)
+- **Honest fills** — a signal is computed on closed candles and filled at the next open; a stop jumped by a gap is filled at the open; fees are charged on the whole leveraged position
 - **Circuit breaker** — stop opening new positions when drawdown exceeds configurable threshold
-- **Risk-per-trade position sizing** — fractional capital allocation based on risk% / stop_loss%, with reserve capital management
+- **Risk-per-trade position sizing** — fractional capital allocation based on risk% / (stop_loss% × leverage), with reserve capital management
 - **Funding fees & liquidation** — realistic perpetual futures simulation with 8h funding, funding-eroded margin for liquidation detection, intra-candle liquidation
 - **Walk-forward validation** — automatic train/test date range splitting to detect overfitting
 - **Data validation** — NaN/non-positive price filtering, OHLC consistency auto-fix, duplicate timestamp removal on both fetch and cache read
 - **Buy & Hold benchmark** — alpha calculation (strategy return vs B&H), drawdown duration analysis, MAE/MFE tracking
 - **Advanced metrics** — annualized Sharpe/Sortino/Calmar, Recovery Factor, Expectancy, consecutive W/L, long/short breakdown, MAE/MFE ratio
-- **Sensitivity analysis** — estimated P&L impact if fees or slippage were doubled
-- **Statistical analysis** — t-test significance, percentage-based Monte Carlo simulation (1000 iterations) with ruin probability
+- **Sensitivity analysis** — P&L if the fees or the slippage this run paid were doubled
+- **Statistical analysis** — one-tailed Student test of a positive mean, bootstrap Monte Carlo (1000 draws with replacement, seeded) with ruin probability
 - **Parallel execution** — worker pool dispatches simulations across all CPU cores
 - **HTML report** — ranked results with category comparison (Long-Only vs Shorting), filter buttons, Calmar column, detailed modal with funding/MAE-MFE/Monte Carlo
 
@@ -54,7 +55,7 @@ All strategies live as `.json` files in `strategies/`. They are auto-discovered 
 
 | Strategy | Description |
 |----------|-------------|
-| `rsi-macd-trend-ride` | RSI oversold + MACD, RSI > 80 exit (best performer) |
+| `rsi-macd-trend-ride` | RSI oversold + MACD, RSI > 80 exit |
 | `turtle` | 200-period Donchian breakout + trailing stop |
 | `supertrend-pullback-momentum` | Supertrend dip buyer + RSI pullback |
 | `supertrend` | ATR-based trend following |
@@ -142,7 +143,7 @@ All settings in `config.json` with a flat format. Validated at startup via Zod.
 | `fees` | Yes | — | Trading fees (e.g., `0.0026` = 0.26%). Fallback when `makerFee`/`takerFee` not set |
 | `makerFee` | No | = `fees` | Maker fee for entries (buy, short). Overrides `fees` for limit orders |
 | `takerFee` | No | = `fees` | Taker fee for exits (sell, cover, stops). Overrides `fees` for market orders |
-| `fundingRate` | No | `0` | Perpetual futures funding rate, applied every 8h during open positions. `0.0001` = 0.01% |
+| `fundingRate` | No | `0` | Perpetual futures funding rate, applied every 8h during leveraged or short positions, always as a cost. `0.0001` = 0.01% |
 | `slippage` | No | `0` | Slippage per trade. Buy/cover at `price*(1+slippage)`, sell/short at `price*(1-slippage)`. `0.001` = 0.1% |
 | `initialCapital` | Yes | — | Starting capital for each simulation run |
 | `symbols` | Yes | — | Trading pairs array (e.g., `["ETHUSDT", "SOLUSDT"]`). Matrix across all strategies |
@@ -158,13 +159,14 @@ All settings in `config.json` with a flat format. Validated at startup via Zod.
 | `stop_loss_pct` | No | _(none)_ | Stop loss: exit when price moves against entry by this %. `0.08` = 8%. Checked intra-candle |
 | `trailing_stop_pct` | No | _(none)_ | Trailing stop: exit when price retraces from peak/trough by this %. `0.12` = 12% retrace |
 | `max_drawdown_pct` | No | _(none)_ | Circuit breaker: permanently stop opening new positions when drawdown exceeds threshold. `0.25` = 25%. Existing positions are NOT closed |
-| `risk_per_trade` | No | _(none)_ | Fractional position sizing: invest `risk_per_trade / stop_loss_pct` of capital per trade. Remainder in reserve. **Requires `stop_loss_pct`**. `0.02` with SL=8% → 25% invested, 75% reserved |
+| `risk_per_trade` | No | _(none)_ | Fractional position sizing: invest `min(1, risk_per_trade / (stop_loss_pct × leverage))` of capital per trade. Remainder in reserve. **Requires `stop_loss_pct`**. `0.02` with SL=8% → 25% invested, 75% reserved |
 
 **Parameter interactions:**
 - `stop_loss_pct` + `trailing_stop_pct` can coexist — whichever triggers first exits
 - `risk_per_trade` has no effect without `stop_loss_pct`
 - `max_drawdown_pct` is cumulative — once tripped, no more trades even if equity recovers
-- Stops are checked before strategy signals each candle and execute with slippage + taker fee
+- Stops are checked inside each candle, entry candle included, and execute with slippage + taker fee. The nearest level is hit first: a stop loss or trailing stop comes before a liquidation price behind it, except when the candle opens past that price
+- A candle does not tell whether its high or its low came first: a trailing stop known before the candle opened is tested before the candle's own high (low for a short) moves it
 
 ### Other Sections
 
@@ -237,5 +239,18 @@ pnpm lint              # Biome lint
 pnpm format:check      # Biome format check
 pnpm typecheck         # TypeScript type check
 ```
+
+### How the metrics are computed
+
+| Metric | Definition |
+|---|---|
+| Max drawdown, DD duration | On the account value at every candle close, open positions included; durations in days |
+| Sharpe | Mean / sample standard deviation of per-candle account returns × √(candles per year), risk-free rate 0 |
+| Sortino | Same, with the root mean square of negative returns over all candles |
+| Calmar | Compound annual growth rate / max drawdown |
+| Recovery factor | Net profit / max drawdown, in quote currency |
+| Trade profit, win rate, profit factor, expectancy | Per closed trade, net of entry fee, exit fee, funding and slippage |
+
+Not modelled: order book depth, maintenance margin (liquidation happens when the margin reaches zero), exchange price filters and minimum order sizes.
 
 See `AGENTS.md` for full architecture reference and AI assistance guidelines.

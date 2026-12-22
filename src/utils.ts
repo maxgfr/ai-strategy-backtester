@@ -22,6 +22,9 @@ export const formatDate = (date: Date, withHour = false): string => {
     : `${year}-${month}-${day}`
 }
 
+/** UTC calendar day: Binance candles and configured dates are both UTC. */
+export const isoDay = (date: Date): string => date.toISOString().slice(0, 10)
+
 export const formatTimestamp = (date: Date): string =>
   `${date.getFullYear()}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}_${pad2(date.getHours())}${pad2(date.getMinutes())}${pad2(date.getSeconds())}`
 

@@ -12,12 +12,20 @@ import {
 import { readAndLoadData } from './data'
 import { Database, type IDatabase } from './database'
 import { logger } from './logger'
+import { computeDrawdown, computeRiskRatios, UNBOUNDED } from './metrics'
 import { monteCarloSimulation, tTest } from './statistics'
 import { getStrategy } from './strategies/registry'
-import type { StrategyFn } from './strategies/types'
-import { executeBuy, executeCover, executeSell, executeShort } from './trade'
-import type { BinanceInterval, CandleStick } from './types'
-import { formatDate, formatTimestamp, round } from './utils'
+import type { Signal, StrategyFn } from './strategies/types'
+import { getTimeframeMinutes } from './timeframes'
+import {
+  executeBuy,
+  executeCover,
+  executeLiquidation,
+  executeSell,
+  executeShort,
+} from './trade'
+import type { BinanceInterval, CandleStick, LastPosition } from './types'
+import { formatTimestamp, isoDay, round } from './utils'
 
 export type SimulationParams = {
   pair: string
@@ -40,6 +48,13 @@ type WorkerData = {
   maxDrawdownPct?: number
   riskPerTrade?: number
 }
+
+const dataFileName = (
+  pair: string,
+  interval: string,
+  start: Date,
+  end: Date,
+): string => `data/${pair}_${interval}_${isoDay(start)}_${isoDay(end)}.json`
 
 function countFundingPeriods(prevTimeSec: number, currTimeSec: number): number {
   const period = 8 * 3600 // 8 hours in seconds
@@ -98,145 +113,29 @@ function computeTradeStats(db: IDatabase): void {
 function computeAdvancedMetrics(
   db: IDatabase,
   initialCapital: number,
-  backtestDays: number,
+  equity: number[],
+  candleMinutes: number,
 ): void {
-  const allPosition = db.get('historicPosition')
-  const tradeProfits = allPosition
-    .filter((p) => p.tradeProfit !== undefined)
-    .map((p) => p.tradeProfit as number)
-
-  if (tradeProfits.length === 0) {
-    db.set('profitFactor', 0)
-    db.set('maxDrawdown', '0%')
-    db.set('sharpeRatio', 0)
-    db.set('avgTradeProfit', 0)
-    db.set('sortino', 0)
-    db.set('calmarRatio', 0)
-    db.set('recoveryFactor', 0)
-    db.set('avgWin', 0)
-    db.set('avgLoss', 0)
-    db.set('maxConsecutiveWins', 0)
-    db.set('maxConsecutiveLosses', 0)
-    db.set('expectancy', 0)
-    db.set('maxDrawdownDuration', 0)
-    db.set('avgDrawdownDuration', 0)
-    db.set('timeToRecovery', 0)
-    db.set('avgMAE', 0)
-    db.set('avgMFE', 0)
-    db.set('maeToMfeRatio', 0)
-    db.set('tStatistic', 0)
-    db.set('pValue', 1)
-    db.set('isSignificant', false)
-    db.set('monteCarloMedian', 0)
-    db.set('monteCarlo5th', 0)
-    db.set('monteCarlo95th', 0)
-    db.set('ruinProbability', 0)
-    return
-  }
+  const tradeProfits = db
+    .get('historicPosition')
+    .map((p) => p.tradeProfit)
+    .filter((p) => p !== undefined)
 
   const wins = tradeProfits.filter((p) => p > 0)
   const losses = tradeProfits.filter((p) => p < 0)
   const grossProfit = wins.reduce((s, p) => s + p, 0)
   const grossLoss = Math.abs(losses.reduce((s, p) => s + p, 0))
-  const profitFactor = grossLoss === 0 ? 9999 : round(grossProfit / grossLoss)
-
-  // Max drawdown + drawdown duration analysis
-  let maxDrawdown = 0
-  let maxDrawdownPeak = initialCapital
-  let peak = initialCapital
-  let drawdownStart = -1
-  let maxDrawdownDuration = 0
-  let currentDrawdownDuration = 0
-  let totalDrawdownDuration = 0
-  let drawdownCount = 0
-  let longestRecovery = 0
-  let recoveryStart = -1
-
-  for (let i = 0; i < allPosition.length; i++) {
-    const pos = allPosition[i]
-    if (pos.capital > peak) {
-      // New peak — end of drawdown
-      if (drawdownStart >= 0) {
-        const duration = i - drawdownStart
-        totalDrawdownDuration += duration
-        drawdownCount++
-        if (recoveryStart >= 0) {
-          const recovery = i - recoveryStart
-          if (recovery > longestRecovery) longestRecovery = recovery
-        }
-      }
-      peak = pos.capital
-      drawdownStart = -1
-      recoveryStart = -1
-    }
-    const drawdown = (peak - pos.capital) / peak
-    if (drawdown > 0 && drawdownStart < 0) {
-      drawdownStart = i
-      recoveryStart = i
-    }
-    if (drawdown > 0) {
-      currentDrawdownDuration = i - (drawdownStart >= 0 ? drawdownStart : i)
-      if (currentDrawdownDuration > maxDrawdownDuration) {
-        maxDrawdownDuration = currentDrawdownDuration
-      }
-    }
-    if (drawdown > maxDrawdown) {
-      maxDrawdown = drawdown
-      maxDrawdownPeak = peak
-    }
-  }
-  // If still in drawdown at end
-  if (drawdownStart >= 0) {
-    const duration = allPosition.length - drawdownStart
-    totalDrawdownDuration += duration
-    drawdownCount++
-    if (duration > maxDrawdownDuration) maxDrawdownDuration = duration
-  }
-
-  const avgDrawdownDuration =
-    drawdownCount === 0 ? 0 : round(totalDrawdownDuration / drawdownCount)
-
   const n = tradeProfits.length
-  const mean = tradeProfits.reduce((s, p) => s + p, 0) / n
-  // Sample variance (N-1) for unbiased estimate
-  const variance =
-    n < 2 ? 0 : tradeProfits.reduce((s, p) => s + (p - mean) ** 2, 0) / (n - 1)
-  const stdDev = Math.sqrt(variance)
-
-  // Annualized Sharpe: multiply by sqrt(trades per year)
-  const backtestYears = backtestDays / 365
-  const tradesPerYear = backtestYears > 0 ? n / backtestYears : n
-  const annualizationFactor = Math.sqrt(tradesPerYear)
-  const sharpe = stdDev === 0 ? 0 : round((mean / stdDev) * annualizationFactor)
-
-  // Sortino: downside deviation using total N (standard formula with target = 0)
-  const downsideSum = tradeProfits.reduce((s, p) => s + (p < 0 ? p ** 2 : 0), 0)
-  const downsideDev = n < 2 ? 0 : Math.sqrt(downsideSum / (n - 1))
-  const sortino =
-    downsideDev === 0
-      ? mean > 0
-        ? 9999
+  const profitFactor =
+    grossLoss === 0
+      ? grossProfit > 0
+        ? UNBOUNDED
         : 0
-      : round((mean / downsideDev) * annualizationFactor)
+      : round(grossProfit / grossLoss)
 
-  // Total return for Calmar/Recovery
-  const finalCapital = db.get('position').capital
-  const totalReturn = finalCapital - initialCapital
-
-  // Calmar Ratio: annualized return / max drawdown (dollar from the peak that produced it)
-  const maxDrawdownDollar = maxDrawdown * maxDrawdownPeak
-  const annualizedReturn =
-    backtestYears > 0 ? totalReturn / backtestYears : totalReturn
-  const calmarRatio =
-    maxDrawdownDollar === 0 ? 0 : round(annualizedReturn / maxDrawdownDollar)
-
-  // Recovery Factor: total return / max drawdown (dollar)
-  const recoveryFactor =
-    maxDrawdownDollar === 0 ? 0 : round(totalReturn / maxDrawdownDollar)
-
-  // Avg win / avg loss
-  const avgWin = wins.length === 0 ? 0 : round(grossProfit / wins.length)
-  const avgLoss = losses.length === 0 ? 0 : round(grossLoss / losses.length)
+  const drawdown = computeDrawdown(equity)
+  const ratios = computeRiskRatios(equity, candleMinutes)
+  const toDays = (candles: number) => round((candles * candleMinutes) / 1440)
 
   // Max consecutive wins/losses
   let maxConsWins = 0
@@ -256,32 +155,30 @@ function computeAdvancedMetrics(
     // breakeven (p === 0): don't affect streaks
   }
 
-  // Expectancy: (avgWin × winRate) - (avgLoss × lossRate)
-  const winRate = wins.length / tradeProfits.length
-  const lossRate = losses.length / tradeProfits.length
-  const expectancy = round(avgWin * winRate - avgLoss * lossRate)
-
   // Statistical significance (t-test on trade profits)
   const { tStatistic, pValue, isSignificant } = tTest(tradeProfits)
 
   // Monte Carlo simulation
   const mc = monteCarloSimulation(tradeProfits, initialCapital)
 
+  // Expectancy is the mean profit per trade: winRate × avgWin - lossRate × avgLoss
+  const expectancy = n === 0 ? 0 : round((grossProfit - grossLoss) / n)
+
   db.set('profitFactor', profitFactor)
-  db.set('maxDrawdown', `${round(maxDrawdown * 100)}%`)
-  db.set('sharpeRatio', sharpe)
-  db.set('avgTradeProfit', round(mean))
-  db.set('sortino', sortino)
-  db.set('calmarRatio', calmarRatio)
-  db.set('recoveryFactor', recoveryFactor)
-  db.set('avgWin', avgWin)
-  db.set('avgLoss', avgLoss)
+  db.set('maxDrawdown', `${round(drawdown.maxDrawdown * 100)}%`)
+  db.set('sharpeRatio', ratios.sharpe)
+  db.set('avgTradeProfit', expectancy)
+  db.set('sortino', ratios.sortino)
+  db.set('calmarRatio', ratios.calmar)
+  db.set('recoveryFactor', ratios.recoveryFactor)
+  db.set('avgWin', wins.length === 0 ? 0 : round(grossProfit / wins.length))
+  db.set('avgLoss', losses.length === 0 ? 0 : round(grossLoss / losses.length))
   db.set('maxConsecutiveWins', maxConsWins)
   db.set('maxConsecutiveLosses', maxConsLosses)
   db.set('expectancy', expectancy)
-  db.set('maxDrawdownDuration', maxDrawdownDuration)
-  db.set('avgDrawdownDuration', avgDrawdownDuration)
-  db.set('timeToRecovery', longestRecovery)
+  db.set('maxDrawdownDuration', toDays(drawdown.longest))
+  db.set('avgDrawdownDuration', toDays(drawdown.average))
+  db.set('timeToRecovery', toDays(drawdown.longestRecovered))
   db.set('tStatistic', tStatistic)
   db.set('pValue', pValue)
   db.set('isSignificant', isSignificant)
@@ -291,7 +188,7 @@ function computeAdvancedMetrics(
   db.set('ruinProbability', mc.ruinProbability)
 }
 
-type SimulationOptions = {
+export type SimulationOptions = {
   leverage: number
   stopLossPct?: number
   trailingStopPct?: number
@@ -303,31 +200,94 @@ type SimulationOptions = {
   takerFee: number
 }
 
-async function simulation(
-  interval: BinanceInterval,
-  pair: string,
-  startDate: Date,
-  endDate: Date,
-  dbPath: string,
-  strategy: StrategyFn,
-  config: AppConfig,
-  maxArraySize: number,
-  opts: SimulationOptions,
-): Promise<void> {
-  const db = new Database(dbPath, buildDbModel(pair, interval))
-  const historic: Array<CandleStick> = await readAndLoadData(
-    interval,
-    pair,
-    startDate,
-    endDate,
-    `data/${pair}_${interval}_${formatDate(startDate)}_${formatDate(endDate)}.json`,
-  )
+type IntraCandleExit = {
+  kind: 'stop' | 'liquidation'
+  /** Market price at which the exit triggers, before slippage */
+  price: number
+}
 
-  const { initialCapital } = config
+/**
+ * First exit level the market reaches inside a candle.
+ *
+ * A candle does not tell whether its high or its low came first, so levels known
+ * before the candle opened are tested first, nearest first, and the trailing stop
+ * only then follows this candle's own extreme. A level already passed at the open
+ * is filled at the open: the market never traded at the level itself.
+ */
+function findIntraCandleExit(
+  position: LastPosition,
+  candle: CandleStick,
+  extreme: number,
+  funding: number,
+  opts: SimulationOptions,
+): { exit?: IntraCandleExit; extreme: number } {
+  const isLong = position.type === 'buy'
+  const side = isLong ? 1 : -1
+  const adverse = isLong ? candle.low : candle.high
+  const reached = (price: number, level: number) => side * (level - price) >= 0
+  const nearest = isLong ? Math.max : Math.min
+  const worst = isLong ? Math.min : Math.max
+
+  const levels: number[] = []
+  if (opts.stopLossPct !== undefined) {
+    levels.push(position.price * (1 - side * opts.stopLossPct))
+  }
+  if (opts.trailingStopPct !== undefined) {
+    levels.push(extreme * (1 - side * opts.trailingStopPct))
+  }
+  const stop = levels.length > 0 ? nearest(...levels) : undefined
+
+  // Price at which the margin, eroded by funding, is gone. A short can lose more
+  // than its margin even without leverage; an unleveraged long cannot.
+  const liquidation =
+    opts.leverage > 1 || !isLong
+      ? position.price - (side * (position.capital - funding)) / position.assets
+      : undefined
+
+  if (liquidation !== undefined && reached(candle.open, liquidation)) {
+    return { exit: { kind: 'liquidation', price: candle.open }, extreme }
+  }
+  if (
+    stop !== undefined &&
+    reached(adverse, stop) &&
+    (liquidation === undefined || reached(liquidation, stop))
+  ) {
+    return { exit: { kind: 'stop', price: worst(stop, candle.open) }, extreme }
+  }
+  if (liquidation !== undefined && reached(adverse, liquidation)) {
+    return { exit: { kind: 'liquidation', price: liquidation }, extreme }
+  }
+
+  const newExtreme = nearest(extreme, isLong ? candle.high : candle.low)
+  if (opts.trailingStopPct !== undefined) {
+    const trail = newExtreme * (1 - side * opts.trailingStopPct)
+    if (reached(adverse, trail)) {
+      return { exit: { kind: 'stop', price: trail }, extreme: newExtreme }
+    }
+  }
+  return { extreme: newExtreme }
+}
+
+/**
+ * Replay a strategy over candles and store positions and metrics in `db`.
+ *
+ * A signal is computed from closed candles only and filled at the open of the next
+ * one, the first price an order sent after the close can get.
+ */
+export function runBacktest(
+  historic: CandleStick[],
+  strategy: StrategyFn,
+  db: IDatabase,
+  initialCapital: number,
+  interval: BinanceInterval,
+  opts: SimulationOptions,
+  maxArraySize = maxArraySizeForInterval(interval),
+): void {
+  if (historic.length === 0) throw new Error('No candles to backtest')
+
   const {
     leverage,
     stopLossPct,
-    trailingStopPct,
     maxDrawdownPct,
     riskPerTrade,
     fundingRate,
@@ -335,490 +295,213 @@ async function simulation(
     makerFee,
     takerFee,
   } = opts
-  const window: CandleStick[] = []
+  const first = historic[0]
+  const last = historic[historic.length - 1]
 
-  let peakPrice = 0
-  let troughPrice = Number.POSITIVE_INFINITY
-  let accumulatedFunding = 0
+  db.set('initialCapital', initialCapital)
+  db.set('position', {
+    date: '',
+    type: 'sell',
+    price: first.close,
+    assets: 0,
+    capital: initialCapital,
+  })
+  db.set(
+    'hodlAssets',
+    (initialCapital - initialCapital * makerFee) / first.close,
+  )
+  db.set('historicPosition', [])
+
+  // Risk-per-trade: a stop costs leverage × stop distance of what is invested
+  const investedFraction =
+    riskPerTrade !== undefined && stopLossPct !== undefined && stopLossPct > 0
+      ? Math.min(1, riskPerTrade / (stopLossPct * leverage))
+      : 1
+
+  const equity: number[] = [initialCapital]
+  const maeValues: number[] = []
+  const mfeValues: number[] = []
+  let pending: Signal | null = null
+  let extreme = 0 // best price since entry: peak for a long, trough for a short
+  let mae = 0 // max adverse excursion (worst unrealized loss %)
+  let mfe = 0 // max favorable excursion (best unrealized gain %)
+  let funding = 0
   let totalFundingPaid = 0
-  let prevTime = 0
-
-  // Circuit breaker: stop opening new positions after max drawdown
+  let slippageCost = 0
   let equityPeak = initialCapital
   let circuitBreakerTripped = false
 
-  // Risk-per-trade: reserve capital not invested
-  let reserveCapital = 0
-
-  // MAE/MFE tracking per trade
-  let tradeEntryPrice = 0
-  let tradeMAE = 0 // max adverse excursion (worst unrealized loss %)
-  let tradeMFE = 0 // max favorable excursion (best unrealized gain %)
-  let tradeType: 'buy' | 'short' | null = null
-  const maeValues: number[] = []
-  const mfeValues: number[] = []
+  const trackExcursion = (position: LastPosition, price: number) => {
+    const side = position.type === 'buy' ? 1 : -1
+    const move = (side * (price - position.price)) / position.price
+    mae = Math.min(mae, move)
+    mfe = Math.max(mfe, move)
+  }
+  const open = (type: 'buy' | 'short', price: number, date: Date) => {
+    const fill = price * (type === 'buy' ? 1 + slippage : 1 - slippage)
+    const execute = type === 'buy' ? executeBuy : executeShort
+    execute(fill, date, db, makerFee, leverage, investedFraction)
+    const position = db.get('position')
+    if (position.type !== type) return // nothing left to invest
+    slippageCost += Math.abs(fill - price) * position.assets
+    extreme = fill
+    mae = 0
+    mfe = 0
+    funding = 0
+  }
+  const close = (price: number, date: Date) => {
+    const position = db.get('position')
+    const isLong = position.type === 'buy'
+    const fill = price * (isLong ? 1 - slippage : 1 + slippage)
+    const execute = isLong ? executeSell : executeCover
+    execute(fill, date, db, takerFee, leverage, funding)
+    slippageCost += Math.abs(fill - price) * position.assets
+    maeValues.push(mae)
+    mfeValues.push(mfe)
+  }
 
   for (let i = 0; i < historic.length; i++) {
     const candle = historic[i]
-    const price = candle.close
     const date = new Date(candle.time * 1000)
 
-    if (i === 0) {
-      const initialAssets = (initialCapital - initialCapital * makerFee) / price
-      db.set('initialCapital', initialCapital)
-      db.set('position', {
-        date: '',
-        type: 'sell',
-        price,
-        assets: 0,
-        capital: initialCapital,
-      })
-      db.set('hodlAssets', initialAssets)
-      db.set('historicPosition', [])
-      prevTime = candle.time
-    }
-
-    window.push(candle)
-    const dataWindow = window.slice(Math.max(window.length - maxArraySize, 0))
-
-    const lastPosition = db.get('position')
-
-    // === Funding fees (every 8h for leveraged positions) ===
+    // === Funding due since the previous open (perpetuals only: leverage or short) ===
+    const held = db.get('position')
     if (
       fundingRate > 0 &&
-      leverage > 1 &&
-      lastPosition.type !== 'sell' &&
-      i > 0
+      i > 0 &&
+      (held.type === 'short' || (held.type === 'buy' && leverage > 1))
     ) {
-      const periods = countFundingPeriods(prevTime, candle.time)
-      if (periods > 0) {
-        const fundingFee = lastPosition.assets * price * fundingRate * periods
-        accumulatedFunding += fundingFee
-        totalFundingPaid += fundingFee
-      }
-    }
-    prevTime = candle.time
-
-    // === MAE/MFE tracking (intra-candle via high/low) ===
-    if (tradeType === 'buy' && tradeEntryPrice > 0) {
-      const worstMove = (candle.low - tradeEntryPrice) / tradeEntryPrice
-      const bestMove = (candle.high - tradeEntryPrice) / tradeEntryPrice
-      if (worstMove < tradeMAE) tradeMAE = worstMove
-      if (bestMove > tradeMFE) tradeMFE = bestMove
-    } else if (tradeType === 'short' && tradeEntryPrice > 0) {
-      const worstMove = (tradeEntryPrice - candle.high) / tradeEntryPrice
-      const bestMove = (tradeEntryPrice - candle.low) / tradeEntryPrice
-      if (worstMove < tradeMAE) tradeMAE = worstMove
-      if (bestMove > tradeMFE) tradeMFE = bestMove
+      const periods = countFundingPeriods(historic[i - 1].time, candle.time)
+      const fee = held.assets * candle.open * fundingRate * periods
+      funding += fee
+      totalFundingPaid += fee
     }
 
-    // === Liquidation check (leverage only, funding erodes margin) ===
-    if (leverage > 1 && lastPosition.type === 'buy') {
-      const effectiveMargin = lastPosition.capital - accumulatedFunding
-      const liqPrice =
-        effectiveMargin > 0
-          ? lastPosition.price *
-            (1 - effectiveMargin / (lastPosition.capital * leverage))
-          : lastPosition.price // margin already depleted by funding
-      if (candle.low <= liqPrice) {
-        const liqCapital = reserveCapital // invested capital lost, reserve preserved
-        const position = {
-          date: date.toISOString(),
-          type: 'sell' as const,
-          price: liqPrice,
-          capital: liqCapital,
-          assets: 0,
-          tradeProfit: -lastPosition.capital,
-        }
-        db.set('position', position)
-        db.push('historicPosition', position)
-        if (tradeType !== null) {
-          maeValues.push(tradeMAE)
-          mfeValues.push(tradeMFE)
-          tradeType = null
-        }
-        reserveCapital = 0
-        peakPrice = 0
-        accumulatedFunding = 0
-        continue
-      }
+    // === Fill the signal of the previous close at this open ===
+    if (pending === 'buy' || pending === 'short') {
+      open(pending, candle.open, date)
+    } else if (pending !== null) {
+      close(candle.open, date)
     }
-    if (leverage > 1 && lastPosition.type === 'short') {
-      const effectiveMarginShort = lastPosition.capital - accumulatedFunding
-      const liqPriceShort =
-        effectiveMarginShort > 0
-          ? lastPosition.price *
-            (1 + effectiveMarginShort / (lastPosition.capital * leverage))
-          : lastPosition.price
-      if (candle.high >= liqPriceShort) {
-        const liqCapitalShort = reserveCapital
-        const position = {
-          date: date.toISOString(),
-          type: 'sell' as const,
-          price: liqPriceShort,
-          capital: liqCapitalShort,
-          assets: 0,
-          tradeProfit: -lastPosition.capital,
+    pending = null
+
+    // === Stops and liquidation inside the candle ===
+    let position = db.get('position')
+    if (position.type !== 'sell') {
+      const result = findIntraCandleExit(
+        position,
+        candle,
+        extreme,
+        funding,
+        opts,
+      )
+      extreme = result.extreme
+      if (result.exit) {
+        trackExcursion(position, extreme)
+        trackExcursion(position, result.exit.price)
+        if (result.exit.kind === 'liquidation') {
+          executeLiquidation(result.exit.price, date, db)
+          maeValues.push(mae)
+          mfeValues.push(mfe)
+        } else {
+          close(result.exit.price, date)
         }
-        db.set('position', position)
-        db.push('historicPosition', position)
-        if (tradeType !== null) {
-          maeValues.push(tradeMAE)
-          mfeValues.push(tradeMFE)
-          tradeType = null
-        }
-        reserveCapital = 0
-        troughPrice = Number.POSITIVE_INFINITY
-        accumulatedFunding = 0
-        continue
+      } else {
+        trackExcursion(position, candle.low)
+        trackExcursion(position, candle.high)
+        if (i === historic.length - 1) close(candle.close, date)
       }
+      position = db.get('position')
     }
 
-    // === Stop loss check (intra-candle via high/low, execute at stop price + slippage) ===
-    if (stopLossPct !== undefined && lastPosition.type === 'buy') {
-      const stopPrice = lastPosition.price * (1 - stopLossPct)
-      if (candle.low <= stopPrice) {
-        const slippedPrice = stopPrice * (1 - slippage)
-        executeSell(
-          slippedPrice,
-          date,
-          db,
-          takerFee,
-          leverage,
-          accumulatedFunding,
-        )
-        if (tradeType !== null) {
-          maeValues.push(tradeMAE)
-          mfeValues.push(tradeMFE)
-          tradeType = null
-        }
-        // Add reserve back after exit
-        if (reserveCapital > 0) {
-          const pos = db.get('position')
-          db.set('position', { ...pos, capital: pos.capital + reserveCapital })
-          reserveCapital = 0
-        }
-        peakPrice = 0
-        accumulatedFunding = 0
-        continue
-      }
-    }
-    if (stopLossPct !== undefined && lastPosition.type === 'short') {
-      const stopPrice = lastPosition.price * (1 + stopLossPct)
-      if (candle.high >= stopPrice) {
-        const slippedPrice = stopPrice * (1 + slippage)
-        executeCover(
-          slippedPrice,
-          date,
-          db,
-          takerFee,
-          leverage,
-          accumulatedFunding,
-        )
-        if (tradeType !== null) {
-          maeValues.push(tradeMAE)
-          mfeValues.push(tradeMFE)
-          tradeType = null
-        }
-        if (reserveCapital > 0) {
-          const pos = db.get('position')
-          db.set('position', { ...pos, capital: pos.capital + reserveCapital })
-          reserveCapital = 0
-        }
-        troughPrice = Number.POSITIVE_INFINITY
-        accumulatedFunding = 0
-        continue
-      }
-    }
+    // === Mark the account to market at the close ===
+    const side = position.type === 'short' ? -1 : 1
+    const margin =
+      position.capital +
+      side * position.assets * (candle.close - position.price) -
+      (position.type === 'sell' ? 0 : funding)
+    equity.push(
+      Math.max(0, margin) +
+        (position.type === 'sell' ? 0 : (position.reserve ?? 0)),
+    )
 
-    // === Trailing stop check (intra-candle: track peak/trough via high/low, execute at trail price + slippage) ===
-    if (lastPosition.type === 'buy') {
-      if (candle.high > peakPrice) peakPrice = candle.high
-      if (
-        trailingStopPct !== undefined &&
-        peakPrice > 0 &&
-        candle.low <= peakPrice * (1 - trailingStopPct)
-      ) {
-        const trailPrice = peakPrice * (1 - trailingStopPct)
-        const slippedPrice = trailPrice * (1 - slippage)
-        executeSell(
-          slippedPrice,
-          date,
-          db,
-          takerFee,
-          leverage,
-          accumulatedFunding,
-        )
-        if (tradeType !== null) {
-          maeValues.push(tradeMAE)
-          mfeValues.push(tradeMFE)
-          tradeType = null
-        }
-        if (reserveCapital > 0) {
-          const pos = db.get('position')
-          db.set('position', { ...pos, capital: pos.capital + reserveCapital })
-          reserveCapital = 0
-        }
-        peakPrice = 0
-        accumulatedFunding = 0
-        continue
-      }
-    }
-    if (lastPosition.type === 'short') {
-      if (candle.low < troughPrice) troughPrice = candle.low
-      if (
-        trailingStopPct !== undefined &&
-        troughPrice < Number.POSITIVE_INFINITY &&
-        candle.high >= troughPrice * (1 + trailingStopPct)
-      ) {
-        const trailPrice = troughPrice * (1 + trailingStopPct)
-        const slippedPrice = trailPrice * (1 + slippage)
-        executeCover(
-          slippedPrice,
-          date,
-          db,
-          takerFee,
-          leverage,
-          accumulatedFunding,
-        )
-        if (tradeType !== null) {
-          maeValues.push(tradeMAE)
-          mfeValues.push(tradeMFE)
-          tradeType = null
-        }
-        if (reserveCapital > 0) {
-          const pos = db.get('position')
-          db.set('position', { ...pos, capital: pos.capital + reserveCapital })
-          reserveCapital = 0
-        }
-        troughPrice = Number.POSITIVE_INFINITY
-        accumulatedFunding = 0
-        continue
-      }
-    }
-
-    // === Circuit breaker: track equity and stop opening new positions ===
-    if (maxDrawdownPct !== undefined && lastPosition.type === 'sell') {
-      const currentEquity = lastPosition.capital + reserveCapital
-      if (currentEquity > equityPeak) equityPeak = currentEquity
-      if (
-        equityPeak > 0 &&
-        (equityPeak - currentEquity) / equityPeak >= maxDrawdownPct
-      ) {
+    // === Circuit breaker: stop opening positions after a realized drawdown ===
+    if (maxDrawdownPct !== undefined && position.type === 'sell') {
+      equityPeak = Math.max(equityPeak, position.capital)
+      if ((equityPeak - position.capital) / equityPeak >= maxDrawdownPct) {
         circuitBreakerTripped = true
       }
     }
 
-    // === Strategy signal ===
-    const signal = strategy(dataWindow, lastPosition.type)
-
-    if (
-      signal === 'buy' &&
-      lastPosition.type !== 'buy' &&
-      !circuitBreakerTripped
-    ) {
-      const buyPrice = price * (1 + slippage)
-      // Risk-per-trade: only invest a fraction of capital
-      if (
-        riskPerTrade !== undefined &&
-        stopLossPct !== undefined &&
-        stopLossPct > 0
-      ) {
-        const fraction = Math.min(1, riskPerTrade / stopLossPct)
-        const totalCapital = lastPosition.capital
-        const investCapital = totalCapital * fraction
-        reserveCapital = totalCapital - investCapital
-        db.set('position', { ...lastPosition, capital: investCapital })
+    // === Strategy signal, filled at the next open ===
+    if (i === historic.length - 1) break
+    const window = historic.slice(Math.max(i + 1 - maxArraySize, 0), i + 1)
+    const signal = strategy(window, position.type)
+    if (position.type === 'sell') {
+      if ((signal === 'buy' || signal === 'short') && !circuitBreakerTripped) {
+        pending = signal
       }
-      executeBuy(buyPrice, date, db, makerFee, leverage)
-      peakPrice = buyPrice
-      troughPrice = Number.POSITIVE_INFINITY
-      accumulatedFunding = 0
-      tradeEntryPrice = buyPrice
-      tradeMAE = 0
-      tradeMFE = 0
-      tradeType = 'buy'
-    } else if (signal === 'sell' && lastPosition.type === 'buy') {
-      if (tradeType !== null) {
-        maeValues.push(tradeMAE)
-        mfeValues.push(tradeMFE)
-      }
-      const sellPrice = price * (1 - slippage)
-      executeSell(sellPrice, date, db, takerFee, leverage, accumulatedFunding)
-      // Add reserve back after exit
-      if (reserveCapital > 0) {
-        const pos = db.get('position')
-        db.set('position', { ...pos, capital: pos.capital + reserveCapital })
-        reserveCapital = 0
-      }
-      peakPrice = 0
-      accumulatedFunding = 0
-      tradeType = null
-    } else if (
-      signal === 'short' &&
-      lastPosition.type !== 'short' &&
-      !circuitBreakerTripped
-    ) {
-      const shortPrice = price * (1 - slippage)
-      // Risk-per-trade for shorts
-      if (
-        riskPerTrade !== undefined &&
-        stopLossPct !== undefined &&
-        stopLossPct > 0
-      ) {
-        const fraction = Math.min(1, riskPerTrade / stopLossPct)
-        const totalCapital = lastPosition.capital
-        const investCapital = totalCapital * fraction
-        reserveCapital = totalCapital - investCapital
-        db.set('position', { ...lastPosition, capital: investCapital })
-      }
-      executeShort(shortPrice, date, db, makerFee, leverage)
-      troughPrice = shortPrice
-      peakPrice = 0
-      accumulatedFunding = 0
-      tradeEntryPrice = shortPrice
-      tradeMAE = 0
-      tradeMFE = 0
-      tradeType = 'short'
-    } else if (signal === 'cover' && lastPosition.type === 'short') {
-      if (tradeType !== null) {
-        maeValues.push(tradeMAE)
-        mfeValues.push(tradeMFE)
-      }
-      const coverPrice = price * (1 + slippage)
-      executeCover(coverPrice, date, db, takerFee, leverage, accumulatedFunding)
-      if (reserveCapital > 0) {
-        const pos = db.get('position')
-        db.set('position', { ...pos, capital: pos.capital + reserveCapital })
-        reserveCapital = 0
-      }
-      troughPrice = Number.POSITIVE_INFINITY
-      accumulatedFunding = 0
-      tradeType = null
-    }
-
-    // === Final candle: close positions and compute metrics ===
-    if (i === historic.length - 1) {
-      const finalType = db.get('position').type
-      if (finalType === 'buy') {
-        if (tradeType !== null) {
-          maeValues.push(tradeMAE)
-          mfeValues.push(tradeMFE)
-        }
-        const finalSellPrice = price * (1 - slippage)
-        executeSell(
-          finalSellPrice,
-          date,
-          db,
-          takerFee,
-          leverage,
-          accumulatedFunding,
-        )
-        tradeType = null
-      } else if (finalType === 'short') {
-        if (tradeType !== null) {
-          maeValues.push(tradeMAE)
-          mfeValues.push(tradeMFE)
-        }
-        const finalCoverPrice = price * (1 + slippage)
-        executeCover(
-          finalCoverPrice,
-          date,
-          db,
-          takerFee,
-          leverage,
-          accumulatedFunding,
-        )
-        tradeType = null
-      }
-      // Add any remaining reserve
-      if (reserveCapital > 0) {
-        const pos = db.get('position')
-        db.set('position', { ...pos, capital: pos.capital + reserveCapital })
-        reserveCapital = 0
-      }
-      const finalPosition = db.get('position')
-      const hodlAssets = db.get('hodlAssets') ?? 0
-      const hodlGross = hodlAssets * price
-      const hodlMoney = hodlGross - hodlGross * takerFee
-
-      // Buy & Hold benchmark
-      const buyAndHoldReturn = round(hodlMoney - initialCapital)
-      const buyAndHoldPct =
-        initialCapital === 0
-          ? '0%'
-          : `${round(((hodlMoney - initialCapital) / initialCapital) * 100)}%`
-      const strategyReturn = round(finalPosition.capital - initialCapital)
-      const strategyReturnPct =
-        initialCapital === 0
-          ? '0%'
-          : `${round(((finalPosition.capital - initialCapital) / initialCapital) * 100)}%`
-      const alpha = round(
-        (finalPosition.capital - initialCapital) / initialCapital -
-          (hodlMoney - initialCapital) / initialCapital,
-        4,
-      )
-
-      db.set('hodlMoney', hodlMoney)
-      db.set('lastPositionMoney', finalPosition.capital)
-      db.set('profit', finalPosition.capital - hodlMoney)
-      db.set(
-        'percentageProfit',
-        hodlMoney === 0
-          ? '0%'
-          : `${round(((finalPosition.capital - hodlMoney) / hodlMoney) * 100)}%`,
-      )
-      db.set('totalFundingPaid', round(totalFundingPaid))
-
-      // Buy & Hold fields
-      db.set('buyAndHoldReturn', buyAndHoldReturn)
-      db.set('buyAndHoldPct', buyAndHoldPct)
-      db.set('strategyReturn', strategyReturn)
-      db.set('strategyReturnPct', strategyReturnPct)
-      db.set('alpha', alpha)
-
-      // MAE/MFE
-      const avgMAE =
-        maeValues.length === 0
-          ? 0
-          : round(
-              (maeValues.reduce((s, v) => s + v, 0) / maeValues.length) * 100,
-            )
-      const avgMFE =
-        mfeValues.length === 0
-          ? 0
-          : round(
-              (mfeValues.reduce((s, v) => s + v, 0) / mfeValues.length) * 100,
-            )
-      const maeToMfeRatio = avgMFE === 0 ? 0 : round(Math.abs(avgMAE) / avgMFE)
-      db.set('avgMAE', avgMAE)
-      db.set('avgMFE', avgMFE)
-      db.set('maeToMfeRatio', maeToMfeRatio)
-
-      computeTradeStats(db)
-
-      // Sensitivity analysis: estimate impact of doubling fees/slippage
-      const nbClosedTrades = db.get('closePosition') ?? 0
-      const avgFee = (makerFee + takerFee) / 2
-      const feesPerTrade = round(avgFee * initialCapital * 2, 4) // entry + exit
-      const totalFeesEstimate = round(nbClosedTrades * feesPerTrade)
-      const returnIfFees2x = round(strategyReturn - totalFeesEstimate)
-      const slippageCostPerTrade = slippage * initialCapital * 2
-      const returnIfSlippage2x = round(
-        strategyReturn - nbClosedTrades * slippageCostPerTrade,
-      )
-      db.set('feesPerTrade', feesPerTrade)
-      db.set('totalFeesEstimate', totalFeesEstimate)
-      db.set('returnIfFees2x', returnIfFees2x)
-      db.set('returnIfSlippage2x', returnIfSlippage2x)
-
-      const backtestDays =
-        (endDate.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24)
-      computeAdvancedMetrics(db, initialCapital, backtestDays)
+    } else if (signal === (position.type === 'buy' ? 'sell' : 'cover')) {
+      pending = signal
     }
   }
 
-  db.flush()
+  // === Results ===
+  const finalCapital = db.get('position').capital
+  const hodlGross = (db.get('hodlAssets') ?? 0) * last.close
+  const hodlMoney = hodlGross - hodlGross * takerFee
+  const strategyReturn = round(finalCapital - initialCapital)
+  const percentOf = (value: number, base: number) =>
+    base === 0 ? '0%' : `${round((value / base) * 100)}%`
+
+  db.set('hodlMoney', hodlMoney)
+  db.set('lastPositionMoney', finalCapital)
+  db.set('profit', finalCapital - hodlMoney)
+  db.set('percentageProfit', percentOf(finalCapital - hodlMoney, hodlMoney))
+  db.set('totalFundingPaid', round(totalFundingPaid))
+
+  // Buy & Hold benchmark
+  db.set('buyAndHoldReturn', round(hodlMoney - initialCapital))
+  db.set('buyAndHoldPct', percentOf(hodlMoney - initialCapital, initialCapital))
+  db.set('strategyReturn', strategyReturn)
+  db.set(
+    'strategyReturnPct',
+    percentOf(finalCapital - initialCapital, initialCapital),
+  )
+  db.set('alpha', round((finalCapital - hodlMoney) / initialCapital, 4))
+
+  // MAE/MFE
+  const averagePct = (values: number[]) =>
+    values.length === 0
+      ? 0
+      : round((values.reduce((s, v) => s + v, 0) / values.length) * 100)
+  const avgMAE = averagePct(maeValues)
+  const avgMFE = averagePct(mfeValues)
+  db.set('avgMAE', avgMAE)
+  db.set('avgMFE', avgMFE)
+  db.set('maeToMfeRatio', avgMFE === 0 ? 0 : round(Math.abs(avgMAE) / avgMFE))
+
+  computeTradeStats(db)
+
+  // Sensitivity analysis: pay the fees or the slippage of this run a second time
+  const totalFees = db
+    .get('historicPosition')
+    .reduce((s, p) => s + (p.fee ?? 0), 0)
+  const closedTrades = db.get('closePosition') ?? 0
+  db.set(
+    'feesPerTrade',
+    closedTrades === 0 ? 0 : round(totalFees / closedTrades, 4),
+  )
+  db.set('totalFeesEstimate', round(totalFees))
+  db.set('returnIfFees2x', round(strategyReturn - totalFees))
+  db.set('returnIfSlippage2x', round(strategyReturn - slippageCost))
+
+  computeAdvancedMetrics(
+    db,
+    initialCapital,
+    equity,
+    getTimeframeMinutes(interval),
+  )
 }
 
 export async function runSingleSimulation(
@@ -829,30 +512,34 @@ export async function runSingleSimulation(
   dbPath: string,
   strategyName: string,
   config: AppConfig,
-  strategyConfig?: StrategyConfig,
+  strategyConfig?: Partial<StrategyConfig>,
 ): Promise<void> {
   const { fn, leverage } = getStrategy(strategyName, interval)
-  await simulation(
+  const historic = await readAndLoadData(
     interval,
     pair,
     startDate,
     endDate,
-    dbPath,
-    fn,
-    config,
-    maxArraySizeForInterval(interval),
-    {
-      leverage,
-      stopLossPct: strategyConfig?.stop_loss_pct,
-      trailingStopPct: strategyConfig?.trailing_stop_pct,
-      maxDrawdownPct: strategyConfig?.max_drawdown_pct,
-      riskPerTrade: strategyConfig?.risk_per_trade,
-      fundingRate: config.fundingRate,
-      slippage: config.slippage,
-      makerFee: config.makerFee,
-      takerFee: config.takerFee,
-    },
+    dataFileName(pair, interval, startDate, endDate),
   )
+  if (historic.length === 0) {
+    throw new Error(
+      `No ${pair} ${interval} candles between ${isoDay(startDate)} and ${isoDay(endDate)}`,
+    )
+  }
+  const db = new Database(dbPath, buildDbModel(pair, interval))
+  runBacktest(historic, fn, db, config.initialCapital, interval, {
+    leverage,
+    stopLossPct: strategyConfig?.stop_loss_pct,
+    trailingStopPct: strategyConfig?.trailing_stop_pct,
+    maxDrawdownPct: strategyConfig?.max_drawdown_pct,
+    riskPerTrade: strategyConfig?.risk_per_trade,
+    fundingRate: config.fundingRate,
+    slippage: config.slippage,
+    makerFee: config.makerFee,
+    takerFee: config.takerFee,
+  })
+  db.flush()
 }
 
 function spawnWorker(data: WorkerData): Promise<void> {
@@ -934,7 +621,7 @@ export async function runSimulation(
 
   if (params) {
     const strategyName = params.strategy ?? Object.keys(config.strategies)[0]
-    const strategyConfig = config.strategies[strategyName]
+    const strategyConfig = config.strategies[strategyName] ?? config.defaults
     logger.info(
       `Running single backtest: ${strategyName} on ${params.pair} ${params.interval}`,
     )
@@ -944,7 +631,7 @@ export async function runSimulation(
       params.pair,
       params.startDate,
       params.endDate,
-      `${runFolder}/${params.pair}_${params.interval}_${strategyName}_${formatDate(params.startDate)}_${formatDate(params.endDate)}.json`,
+      `${runFolder}/${params.pair}_${params.interval}_${strategyName}_${isoDay(params.startDate)}_${isoDay(params.endDate)}.json`,
       strategyName,
       config,
       strategyConfig,
@@ -976,9 +663,7 @@ export async function runSimulation(
         `Walk-forward enabled: ${(walkForward.trainRatio * 100).toFixed(0)}% train (discarded) / ${((1 - walkForward.trainRatio) * 100).toFixed(0)}% test (kept)`,
       )
       for (const d of effectiveDates) {
-        logger.info(
-          `  Test period: ${formatDate(d.start)} → ${formatDate(d.end)}`,
-        )
+        logger.info(`  Test period: ${isoDay(d.start)} → ${isoDay(d.end)}`)
       }
     }
 
@@ -1001,7 +686,12 @@ export async function runSimulation(
       for (const pair of symbols) {
         for (const tf of timeframes) {
           for (const dateRange of effectiveDates) {
-            const dataKey = `${pair}_${tf}_${formatDate(dateRange.start)}_${formatDate(dateRange.end)}`
+            const dataKey = dataFileName(
+              pair,
+              tf,
+              dateRange.start,
+              dateRange.end,
+            )
             if (!uniqueData.has(dataKey)) {
               uniqueData.set(dataKey, {
                 interval: tf,
@@ -1017,7 +707,7 @@ export async function runSimulation(
               startDateIso: dateRange.start.toISOString(),
               endDateIso: dateRange.end.toISOString(),
               strategyName,
-              dbPath: `${runFolder}/${pair}_${tf}_${strategyName}_${formatDate(dateRange.start)}_${formatDate(dateRange.end)}.json`,
+              dbPath: `${runFolder}/${pair}_${tf}_${strategyName}_${isoDay(dateRange.start)}_${isoDay(dateRange.end)}.json`,
               stopLossPct: stop_loss_pct,
               trailingStopPct: trailing_stop_pct,
               maxDrawdownPct: max_drawdown_pct,
@@ -1035,20 +725,43 @@ export async function runSimulation(
 
     logger.info(`Downloading ${uniqueData.size} unique data files...`)
     const downloadStart = Date.now()
+    const emptyFiles = new Set<string>()
     await Promise.all(
-      Array.from(uniqueData.entries()).map(([key, d]) =>
-        readAndLoadData(d.interval, d.pair, d.start, d.end, `data/${key}.json`),
-      ),
+      Array.from(uniqueData.entries()).map(async ([file, d]) => {
+        const candles = await readAndLoadData(
+          d.interval,
+          d.pair,
+          d.start,
+          d.end,
+          file,
+        )
+        if (candles.length === 0) emptyFiles.add(file)
+      }),
     )
+    for (const file of emptyFiles) {
+      logger.warn(`Skipping ${file}: Binance has no candles for this range`)
+    }
+    const runnable = allCombinations.filter(
+      (c) =>
+        !emptyFiles.has(
+          dataFileName(
+            c.pair,
+            c.interval,
+            new Date(c.startDateIso),
+            new Date(c.endDateIso),
+          ),
+        ),
+    )
+    if (runnable.length === 0) throw new Error('No candles to backtest')
     const downloadElapsed = ((Date.now() - downloadStart) / 1000).toFixed(1)
     logger.info(`Data download completed in ${downloadElapsed}s`)
 
     const maxWorkers = availableParallelism()
     logger.info(
-      `Dispatching ${allCombinations.length} simulations across ${Math.min(maxWorkers, allCombinations.length)} parallel processes`,
+      `Dispatching ${runnable.length} simulations across ${Math.min(maxWorkers, runnable.length)} parallel processes`,
     )
 
-    await runWorkerPool(allCombinations, maxWorkers)
+    await runWorkerPool(runnable, maxWorkers)
   }
 
   const totalElapsed = ((Date.now() - simulationStart) / 1000).toFixed(1)

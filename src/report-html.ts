@@ -13,6 +13,7 @@ export type SimulationResult = {
     profit?: number
     percentageProfit?: string
     nbPosition?: number
+    closePosition?: number
     percentagePosition?: string
     profitFactor?: number
     maxDrawdown?: string
@@ -109,7 +110,7 @@ function computeStrategyAverages(
     const avgFinalCapital =
       group.reduce((s, r) => s + (r.data.lastPositionMoney ?? 0), 0) / count
     const avgTrades =
-      group.reduce((s, r) => s + (r.data.nbPosition ?? 0), 0) / count
+      group.reduce((s, r) => s + (r.data.closePosition ?? 0), 0) / count
     const avgProfitPercent =
       group.reduce((s, r) => s + parsePercent(r.data.percentageProfit), 0) /
       count
@@ -184,7 +185,7 @@ function buildBestCard(
           <div class="best-item"><span class="label">Profit Factor</span><span class="value">${formatPF(best.data.profitFactor)}</span></div>
           <div class="best-item"><span class="label">Max Drawdown</span><span class="value">${best.data.maxDrawdown ?? 'N/A'}</span></div>
           <div class="best-item"><span class="label">Sharpe Ratio</span><span class="value">${best.data.sharpeRatio ?? 'N/A'}</span></div>
-          <div class="best-item"><span class="label">Trades</span><span class="value">${best.data.nbPosition ?? 0}</span></div>
+          <div class="best-item"><span class="label">Trades</span><span class="value">${best.data.closePosition ?? 0}</span></div>
           <div class="best-item"><span class="label">Sortino</span><span class="value">${best.data.sortino ?? 'N/A'}</span></div>
           <div class="best-item"><span class="label">Recovery Factor</span><span class="value">${best.data.recoveryFactor ?? 'N/A'}</span></div>
           <div class="best-item"><span class="label">Calmar Ratio</span><span class="value">${best.data.calmarRatio ?? 'N/A'}</span></div>
@@ -437,7 +438,9 @@ function buildChartScript(
           if (t.capital != null) {
             var eqTime = Math.floor(new Date(t.date).getTime() / 1000);
             var eqClosest = findClosestTime(candleTimes, eqTime);
-            equityData.push({ time: eqClosest, value: t.capital });
+            // One point per candle: a stop can close a trade in the candle that opened it
+            if (equityData.length > 0 && equityData[equityData.length - 1].time === eqClosest) equityData.pop();
+            equityData.push({ time: eqClosest, value: t.capital + (t.reserve || 0) });
           }
         }
         if (equityData.length > 0) {
@@ -494,7 +497,7 @@ function buildChartScript(
         '<td>' + date + '</td>' +
         '<td class="' + typeClass + '">' + t.type.toUpperCase() + '</td>' +
         '<td>$' + t.price.toFixed(2) + '</td>' +
-        '<td>$' + t.capital.toFixed(2) + '</td>' +
+        '<td>$' + (t.capital + (t.reserve || 0)).toFixed(2) + '</td>' +
         '<td>' + (t.assets ? t.assets.toFixed(4) : '0') + '</td>' +
         '<td>' + profitCell + '</td>' +
         '</tr>';
@@ -524,7 +527,7 @@ function buildChartScript(
       '<span class="metric"><strong>PF:</strong> ' + meta.profitFactor + '</span>' +
       '<span class="metric"><strong>Expectancy:</strong> $' + meta.expectancy + '</span>' +
       '<span class="metric"><strong>Calmar:</strong> ' + meta.calmar + '</span>' +
-      '<span class="metric"><strong>DD Duration:</strong> ' + meta.maxDDDuration + '</span>' +
+      '<span class="metric"><strong>DD Duration:</strong> ' + meta.maxDDDuration + ' days</span>' +
       '<span class="metric"><strong>MAE:</strong> ' + meta.avgMAE + '%</span>' +
       '<span class="metric"><strong>MFE:</strong> ' + meta.avgMFE + '%</span>' +
       '<span class="metric"><strong>MAE/MFE:</strong> ' + meta.maeToMfeRatio + '</span>' +
@@ -752,7 +755,7 @@ function buildTop10Section(results: SimulationResult[]): string {
         <div class="top10-name">${a.strategy.toUpperCase()}</div>
         <span class="category-badge ${categoryBadgeClass(a.category)}">${a.category}</span>
         <div class="top10-stats">
-          <div class="top10-stat"><span class="label">Avg Profit</span><span class="value ${profitClass}">${a.avgProfitPercent}%</span></div>
+          <div class="top10-stat"><span class="label">Avg Profit vs HODL</span><span class="value ${profitClass}">${a.avgProfitPercent}%</span></div>
           <div class="top10-stat"><span class="label">Avg Trades</span><span class="value">${a.avgTrades}</span></div>
           <div class="top10-stat"><span class="label">Avg Win Rate</span><span class="value">${a.avgWinRate}%</span></div>
           <div class="top10-stat"><span class="label">Avg Max DD</span><span class="value">${a.avgMaxDrawdown}%</span></div>
@@ -787,7 +790,7 @@ function buildTop10Section(results: SimulationResult[]): string {
       ? `<div class="table-wrapper" style="margin-top: 1rem;">
       <table>
         <thead><tr>
-          <th>Rank</th><th>Strategy</th><th>Category</th><th>Avg Profit</th><th>Avg Trades</th><th>Avg Win Rate</th><th>Avg Max DD</th><th>Avg Sharpe</th><th>Avg Sortino</th><th>Avg Expectancy</th>
+          <th>Rank</th><th>Strategy</th><th>Category</th><th>Avg Profit vs HODL</th><th>Avg Trades</th><th>Avg Win Rate</th><th>Avg Max DD</th><th>Avg Sharpe</th><th>Avg Sortino</th><th>Avg Expectancy</th>
         </tr></thead>
         <tbody>${listRows}</tbody>
       </table>
@@ -856,7 +859,7 @@ function buildRankingsTable(sorted: SimulationResult[]): string {
           <td>${formatPF(r.data.profitFactor)}</td>
           <td>${r.data.maxDrawdown ?? 'N/A'}</td>
           <td>${r.data.sharpeRatio ?? 'N/A'}</td>
-          <td>${r.data.nbPosition ?? 0}</td>
+          <td>${r.data.closePosition ?? 0}</td>
           <td>${r.data.sortino ?? 'N/A'}</td>
           <td class="${colorClass(r.data.expectancy ?? 0)}">$${r.data.expectancy ?? 0}</td>
           <td>${r.data.recoveryFactor ?? 'N/A'}</td>
@@ -965,7 +968,7 @@ export function generateHtml(
       buyAndHold: r.data.buyAndHoldPct ?? 'N/A',
       alpha:
         r.data.alpha !== undefined ? `${round(r.data.alpha * 100)}%` : 'N/A',
-      trades: r.data.nbPosition ?? 0,
+      trades: r.data.closePosition ?? 0,
       winRate: r.data.percentagePosition ?? 'N/A',
       maxDrawdown: r.data.maxDrawdown ?? 'N/A',
       sharpe: r.data.sharpeRatio ?? 0,

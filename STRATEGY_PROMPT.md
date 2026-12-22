@@ -404,10 +404,10 @@ These are common mistakes that produce bad strategies. Avoid them:
 
 ## Design Principles (Lessons from Backtests)
 
-These are proven insights from backtesting 20+ strategies on ETHUSDT 2022-2026:
+These are hypotheses drawn from backtests on ETHUSDT 2022-2026, not proven rules. With the shipped `config.json` (6h, ETH and SOL), 14 of 52 runs end in profit and none is statistically significant. Always check a strategy on another symbol and another period.
 
-1. **Trend following dominates** — The best strategy (trend-momentum-rider, +337%) is a simple trend follower with MACD filter. All top 5 performers are trend-following strategies, NOT bottom-pickers.
-2. **Simple > Complex** — trend-momentum-rider has 2 buy conditions and 1 sell condition. More conditions != better.
+1. **Trend following looks stronger than bottom-picking** — But stops matter as much as signals: `trend-momentum-rider` on ETHUSDT 6h (2022-01 to 2026-02) returns +112% without stops and -33% with its configured ones.
+2. **Simple > Complex** — 2 buy conditions and 1 sell condition are often enough. Fewer rules overfit less.
 3. **6h is the best timeframe** — 6h outperforms 4h consistently. 12h is also strong for slow strategies.
 4. **Shorts are destructive** — Nearly all strategies with short trades lose money. Avoid shorts unless you have a very specific edge.
 5. **ADX > 20 reduces noise** — Adding `["adx.adx", ">", 20]` removes signals in ranging/choppy markets.

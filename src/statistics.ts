@@ -1,8 +1,8 @@
 import { round } from './utils'
 
 /**
- * One-sample t-test: tests whether the mean of profits is significantly > 0.
- * Returns { tStatistic, pValue, isSignificant }.
+ * One-sample, one-tailed t-test: is the mean of `values` greater than 0?
+ * A losing strategy is never significant, however consistent its losses are.
  */
 export function tTest(values: number[]): {
   tStatistic: number
@@ -21,16 +21,13 @@ export function tTest(values: number[]): {
   if (stdErr === 0) {
     return {
       tStatistic: mean > 0 ? 9999 : mean < 0 ? -9999 : 0,
-      pValue: mean === 0 ? 1 : 0,
-      isSignificant: mean !== 0,
+      pValue: mean > 0 ? 0 : 1,
+      isSignificant: mean > 0,
     }
   }
 
   const t = mean / stdErr
-  // Approximate p-value using normal distribution for large n (>30)
-  // For smaller n, use a simple approximation
-  const df = n - 1
-  const pValue = approximatePValue(Math.abs(t), df)
+  const pValue = studentUpperTail(t, n - 1)
 
   return {
     tStatistic: round(t, 4),
@@ -39,50 +36,30 @@ export function tTest(values: number[]): {
   }
 }
 
-/**
- * Approximate one-tailed p-value for t-distribution.
- * Uses normal approximation for df > 30, otherwise a rough approximation.
- */
-function approximatePValue(absT: number, df: number): number {
-  if (df > 30) {
-    // Normal approximation
-    return 1 - normalCdf(absT)
+/** P(T > t) for Student's t-distribution, exact for any whole number of degrees of freedom. */
+function studentUpperTail(t: number, df: number): number {
+  // Closed-form series of Abramowitz & Stegun 26.7.3 (odd df) and 26.7.4 (even df):
+  // `central` is P(|T| < |t|)
+  const theta = Math.atan(Math.abs(t) / Math.sqrt(df))
+  const cos2 = Math.cos(theta) ** 2
+  const isOdd = df % 2 === 1
+  let term = isOdd ? Math.cos(theta) : 1
+  let sum = df === 1 ? 0 : term
+  for (let k = isOdd ? 3 : 2; k <= df - 2; k += 2) {
+    term *= ((k - 1) / k) * cos2
+    sum += term
   }
-  // Simple approximation for small df using the relation:
-  // p ≈ (1 - normalCdf(absT * (1 - 1/(4*df))))
-  const adjusted = absT * (1 - 1 / (4 * df))
-  return 1 - normalCdf(adjusted)
+  const central = isOdd
+    ? (2 / Math.PI) * (theta + Math.sin(theta) * sum)
+    : Math.sin(theta) * sum
+  const tail = Math.max(0, 1 - central) / 2
+  return t > 0 ? tail : 1 - tail
 }
 
 /**
- * Standard normal CDF approximation (Abramowitz and Stegun formula 26.2.17)
- */
-function normalCdf(x: number): number {
-  if (x < -8) return 0
-  if (x > 8) return 1
-
-  const a1 = 0.254829592
-  const a2 = -0.284496736
-  const a3 = 1.421413741
-  const a4 = -1.453152027
-  const a5 = 1.061405429
-  const p = 0.3275911
-
-  const sign = x < 0 ? -1 : 1
-  const absX = Math.abs(x)
-  const t = 1 / (1 + p * absX)
-  const y =
-    1 -
-    ((((a5 * t + a4) * t + a3) * t + a2) * t + a1) *
-      t *
-      Math.exp(-0.5 * absX * absX)
-
-  return 0.5 * (1 + sign * y)
-}
-
-/**
- * Monte Carlo simulation: shuffle trade profits and compute equity curves.
- * Returns percentile statistics and ruin probability.
+ * Monte Carlo simulation: draw as many trades as the backtest made, with
+ * replacement, and compound them. Reordering the same trades would always end on
+ * the same capital. Seeded, so a run gives the same figures every time.
  */
 export function monteCarloSimulation(
   tradeProfits: number[],
@@ -110,16 +87,16 @@ export function monteCarloSimulation(
     equity = Math.max(equity + profit, 0)
   }
 
+  const random = seededRandom(1)
   const finalCapitals: number[] = []
   let ruinCount = 0
 
   for (let i = 0; i < iterations; i++) {
-    const shuffled = shuffleArray(tradeReturns)
     let capital = initialCapital
     let ruined = false
 
-    for (const ret of shuffled) {
-      capital *= 1 + ret
+    for (let draw = 0; draw < tradeReturns.length; draw++) {
+      capital *= 1 + tradeReturns[Math.floor(random() * tradeReturns.length)]
       if (capital <= 0) {
         ruined = true
         capital = 0
@@ -145,16 +122,13 @@ export function monteCarloSimulation(
   }
 }
 
-/**
- * Fisher-Yates shuffle (creates a new array, does not mutate input).
- */
-function shuffleArray<T>(arr: T[]): T[] {
-  const result = [...arr]
-  for (let i = result.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1))
-    const temp = result[i]
-    result[i] = result[j]
-    result[j] = temp
+/** Mulberry32: small deterministic generator of numbers in [0, 1). */
+function seededRandom(seed: number): () => number {
+  let state = seed
+  return () => {
+    state = (state + 0x6d2b79f5) | 0
+    let t = Math.imul(state ^ (state >>> 15), 1 | state)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
   }
-  return result
 }

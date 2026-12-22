@@ -13,9 +13,14 @@ export type LastPosition = {
   date: string
   type: Position
   price: number
+  /** Open position: margin net of the entry fee. Flat: whole account. */
   capital: number
   assets: number
   tradeProfit?: number
+  /** Fee paid by this transaction */
+  fee?: number
+  /** Capital left out of an open position (risk-per-trade sizing) */
+  reserve?: number
 }
 
 export type BinanceInterval =
@@ -82,7 +87,7 @@ export type DbSchema = {
   strategyReturn?: number
   strategyReturnPct?: string
   alpha?: number
-  // Drawdown analysis
+  // Drawdown analysis (durations in days)
   maxDrawdownDuration?: number
   avgDrawdownDuration?: number
   timeToRecovery?: number

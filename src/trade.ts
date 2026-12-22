@@ -1,26 +1,76 @@
 import type { IDatabase } from './database'
+import type { LastPosition } from './types'
 
+const openPosition = (
+  type: 'buy' | 'short',
+  price: number,
+  date: Date,
+  db: IDatabase,
+  fees: number,
+  leverage: number,
+  fraction: number,
+): void => {
+  const lastPosition = db.get('position')
+  const invested = lastPosition.capital * fraction
+  // The exchange charges the whole position, borrowed part included
+  const fee = fees * invested * leverage
+  const capital = invested - fee
+  if (capital <= 0) return
+  const position = {
+    date: date.toISOString(),
+    type,
+    price,
+    capital,
+    assets: (capital * leverage) / price,
+    fee,
+    reserve: lastPosition.capital - invested,
+  }
+  db.set('position', position)
+  db.push('historicPosition', position)
+}
+
+/** Record an exit: `margin` is what remains of the invested part. */
+const closePosition = (
+  price: number,
+  date: Date,
+  db: IDatabase,
+  lastPosition: LastPosition,
+  margin: number,
+  fee: number,
+): void => {
+  const remaining = Math.max(0, margin)
+  const position = {
+    date: date.toISOString(),
+    type: 'sell' as const,
+    price,
+    capital: remaining + (lastPosition.reserve ?? 0),
+    assets: 0,
+    // Net of both the entry fee and the exit fee
+    tradeProfit: remaining - lastPosition.capital - (lastPosition.fee ?? 0),
+    fee,
+  }
+  db.set('position', position)
+  db.push('historicPosition', position)
+}
+
+/** Buy with `fraction` of the capital; the rest is kept in reserve. */
 export const executeBuy = (
   price: number,
   date: Date,
   db: IDatabase,
   fees: number,
   leverage = 1,
-): void => {
-  const lastPosition = db.get('position')
-  if (lastPosition.capital === 0) return
-  const capital = lastPosition.capital - fees * lastPosition.capital
-  const assets = (capital * leverage) / price
-  const position = {
-    date: date.toISOString(),
-    type: 'buy' as const,
-    price,
-    capital,
-    assets,
-  }
-  db.set('position', position)
-  db.push('historicPosition', position)
-}
+  fraction = 1,
+): void => openPosition('buy', price, date, db, fees, leverage, fraction)
+
+export const executeShort = (
+  price: number,
+  date: Date,
+  db: IDatabase,
+  fees: number,
+  leverage = 1,
+  fraction = 1,
+): void => openPosition('short', price, date, db, fees, leverage, fraction)
 
 export const executeSell = (
   price: number,
@@ -34,42 +84,9 @@ export const executeSell = (
   if (lastPosition.assets === 0) return
   const grossValue = price * lastPosition.assets
   const borrowed = lastPosition.capital * (leverage - 1)
-  let capital = grossValue - borrowed
-  capital = capital - fees * grossValue - fundingCost
-  if (capital < 0) capital = 0
-  const tradeProfit = capital - lastPosition.capital
-  const position = {
-    date: date.toISOString(),
-    type: 'sell' as const,
-    price,
-    capital,
-    assets: 0,
-    tradeProfit,
-  }
-  db.set('position', position)
-  db.push('historicPosition', position)
-}
-
-export const executeShort = (
-  price: number,
-  date: Date,
-  db: IDatabase,
-  fees: number,
-  leverage = 1,
-): void => {
-  const lastPosition = db.get('position')
-  if (lastPosition.capital === 0) return
-  const capital = lastPosition.capital - fees * lastPosition.capital
-  const assets = (capital * leverage) / price
-  const position = {
-    date: date.toISOString(),
-    type: 'short' as const,
-    price,
-    capital,
-    assets,
-  }
-  db.set('position', position)
-  db.push('historicPosition', position)
+  const fee = fees * grossValue
+  const margin = grossValue - borrowed - fee - fundingCost
+  closePosition(price, date, db, lastPosition, margin, fee)
 }
 
 export const executeCover = (
@@ -82,19 +99,22 @@ export const executeCover = (
 ): void => {
   const lastPosition = db.get('position')
   if (lastPosition.assets === 0) return
-  let capital =
-    lastPosition.capital + (lastPosition.price - price) * lastPosition.assets
-  capital = capital - fees * price * lastPosition.assets - fundingCost
-  if (capital < 0) capital = 0
-  const tradeProfit = capital - lastPosition.capital
-  const position = {
-    date: date.toISOString(),
-    type: 'sell' as const,
-    price,
-    capital,
-    assets: 0,
-    tradeProfit,
-  }
-  db.set('position', position)
-  db.push('historicPosition', position)
+  const fee = fees * price * lastPosition.assets
+  const margin =
+    lastPosition.capital +
+    (lastPosition.price - price) * lastPosition.assets -
+    fee -
+    fundingCost
+  closePosition(price, date, db, lastPosition, margin, fee)
+}
+
+/** The invested part is lost; only the reserve survives. */
+export const executeLiquidation = (
+  price: number,
+  date: Date,
+  db: IDatabase,
+): void => {
+  const lastPosition = db.get('position')
+  if (lastPosition.assets === 0) return
+  closePosition(price, date, db, lastPosition, 0, 0)
 }

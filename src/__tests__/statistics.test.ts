@@ -47,7 +47,53 @@ describe('tTest', () => {
   })
 })
 
+describe('tTest against published Student t values', () => {
+  // Pairs with a chosen t statistic: mean m, deviation d gives t = m / (d / sqrt(n))
+  const sample = (t: number, n: number) => {
+    const base = Array.from({ length: n }, (_, i) => i - (n - 1) / 2)
+    const deviation = Math.sqrt(base.reduce((s, v) => s + v * v, 0) / (n - 1))
+    return base.map((v) => v + (t * deviation) / Math.sqrt(n))
+  }
+
+  it.each([
+    // [t, sample size, one-tailed p] from the standard t table
+    [6.314, 2, 0.05],
+    [2.92, 3, 0.05],
+    [2.776, 5, 0.025],
+    [2.015, 6, 0.05],
+    [1.697, 31, 0.05],
+    [1.66, 101, 0.05],
+  ])('t=%f with %i trades gives p=%f', (t, n, p) => {
+    const result = tTest(sample(t, n))
+    expect(result.tStatistic).toBeCloseTo(t, 3)
+    expect(result.pValue).toBeCloseTo(p, 3)
+  })
+
+  it('never calls a consistent loser significant', () => {
+    const losers = tTest(sample(-8, 20))
+    expect(losers.pValue).toBeCloseTo(1, 4)
+    expect(losers.isSignificant).toBe(false)
+    expect(tTest([-100, -100, -100]).isSignificant).toBe(false)
+  })
+})
+
 describe('monteCarloSimulation', () => {
+  it('spreads outcomes instead of reordering the same trades', () => {
+    // Two trades, +100% and -50%: the four equally likely draws end on
+    // 40000, 10000, 10000 and 2500
+    const result = monteCarloSimulation([10000, -10000], 10000)
+    expect(result.p5).toBe(2500)
+    expect(result.median).toBe(10000)
+    expect(result.p95).toBe(40000)
+  })
+
+  it('gives the same figures for the same trades', () => {
+    const profits = [500, -300, 200, -100]
+    expect(monteCarloSimulation(profits, 10000)).toEqual(
+      monteCarloSimulation(profits, 10000),
+    )
+  })
+
   it('returns zeros for empty profits', () => {
     const result = monteCarloSimulation([], 10000)
     expect(result.median).toBe(0)

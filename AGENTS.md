@@ -25,7 +25,7 @@ Crypto strategy backtester using Binance historical data. Entry point is a plain
 
 ```
 strategies/                          # ALL strategies as JSON (no TS strategies, no prefixes)
-├── rsi-macd-trend-ride.json         # RSI oversold + MACD, RSI > 80 exit ★ BEST
+├── rsi-macd-trend-ride.json         # RSI oversold + MACD, RSI > 80 exit
 ├── turtle.json                      # 200-period Donchian breakout + trailing stop
 ├── supertrend-pullback-momentum.json # Supertrend dip buyer
 ├── supertrend.json                  # ATR-based trend following
@@ -48,18 +48,19 @@ strategies/                          # ALL strategies as JSON (no TS strategies,
 ├── elder-impulse.json               # Elder Ray impulse + EMA trend + ADX
 ├── dpo-rsi-pullback.json            # DPO cycle + RSI pullback + close > Supertrend
 ├── adaptive-momentum-reversal.json  # Asymmetric long/short 2x leverage: RSI+MACD bottoms, Supertrend+MACD+ADX shorts
-└── trend-momentum-rider.json        # Supertrend + MACD momentum, patient Supertrend exit ★ NEW CHAMPION
+└── trend-momentum-rider.json        # Supertrend + MACD momentum, patient Supertrend exit
 src/
 ├── backtest.ts             # Entry point: backtesting CLI (accepts --report, --config)
 ├── generate.ts             # CLI entry point for AI strategy generation
-├── simulation.ts           # Simulation engine: worker pool, metrics, funding/liquidation/stops
+├── simulation.ts           # Simulation engine: `runBacktest` (pure replay of candles), worker pool
 ├── simulation.worker.ts    # Worker process for parallel backtesting
+├── metrics.ts              # Drawdown, Sharpe, Sortino, Calmar and recovery factor of an equity curve
 ├── report.ts               # Report orchestration: load results, classify, call report-html
 ├── report-html.ts          # HTML template generation (charts, tables, filters, styling)
 ├── config.ts               # Config loader (reads config.json → flat AppConfig, defaults merging)
 ├── data.ts                 # OHLCV data fetching (Binance) and caching to disk
 ├── database.ts             # Synchronous JSON file store (plain fs, no lowdb)
-├── trade.ts                # Buy/sell/short/cover execution logic with leverage (used by simulation)
+├── trade.ts                # Buy/sell/short/cover/liquidation accounting with fees, leverage and reserve
 ├── logger.ts               # Winston logger configuration
 ├── types.ts                # Core types (CandleStick, Position, DbSchema, BinanceInterval)
 ├── utils.ts                # Utilities (round, formatDate, addMonths)
@@ -140,7 +141,7 @@ All configuration is externalized in `config.json` at the project root. Loaded b
 | `fees` | **Yes** | — | 0–1 | Trading fees (e.g., `0.0026` = 0.26%) — used as fallback when `makerFee`/`takerFee` not set |
 | `makerFee` | No | = `fees` | 0–1 | Maker fee for limit orders (entries: buy, short). Overrides `fees` for entries |
 | `takerFee` | No | = `fees` | 0–1 | Taker fee for market orders (exits: sell, cover, stops, liquidations). Overrides `fees` for exits |
-| `fundingRate` | No | `0` | 0–0.01 | Funding rate for perpetual futures (applied every 8h crossing during open positions). `0.0001` = 0.01% per 8h period |
+| `fundingRate` | No | `0` | 0–0.01 | Funding rate for perpetual futures (applied every 8h crossing during leveraged or short positions, always as a cost). `0.0001` = 0.01% per 8h period |
 | `slippage` | No | `0` | 0–0.1 | Slippage per trade. Buy/cover execute at `price*(1+slippage)`, sell/short at `price*(1-slippage)`. `0.001` = 0.1% |
 | `initialCapital` | **Yes** | — | > 0 | Starting capital for each simulation run |
 | `symbols` | **Yes** | — | string[] | Trading pairs (e.g., `["ETHUSDT", "SOLUSDT"]`). Simulation runs matrix across all symbols × strategies × timeframes |
@@ -170,13 +171,14 @@ Each strategy is configured individually under `strategies.<name>`. The key must
 | `stop_loss_pct` | No | = `defaults.stop_loss_pct` | 0–1 | Stop loss: exit when price moves against entry by this percentage. Long: exit if `price <= entry * (1 - SL)`. Short: exit if `price >= entry * (1 + SL)`. `0.08` = 8% from entry. Applied intra-candle (checks high/low) |
 | `trailing_stop_pct` | No | = `defaults.trailing_stop_pct` | 0–1 | Trailing stop: exit when price retraces from peak (long) or trough (short) by this percentage. Long: tracks highest price since entry, exits if `price <= peak * (1 - TS)`. Short: tracks lowest price since entry, exits if `price >= trough * (1 + TS)`. `0.12` = 12% retrace. Applied intra-candle |
 | `max_drawdown_pct` | No | = `defaults.max_drawdown_pct` | 0–1 | Circuit breaker: permanently stops opening new positions when account drawdown from equity peak exceeds this threshold. `0.25` = 25% drawdown. Once tripped, no new trades for the rest of the simulation. Only checked when flat (not during open positions). Existing positions are NOT closed |
-| `risk_per_trade` | No | = `defaults.risk_per_trade` | 0–1 | Fractional position sizing: only invest `min(1, risk_per_trade / stop_loss_pct)` of capital per trade. Remainder is held in reserve and re-added after exit. **Requires `stop_loss_pct` to be set** (ignored otherwise). `0.02` = risk 2% of capital per trade. With SL=8%: invests 25% of capital, reserves 75%. Reduces drawdown but also reduces gains |
+| `risk_per_trade` | No | = `defaults.risk_per_trade` | 0–1 | Fractional position sizing: only invest `min(1, risk_per_trade / (stop_loss_pct × leverage))` of capital per trade. Remainder is held in reserve and re-added after exit. **Requires `stop_loss_pct` to be set** (ignored otherwise). `0.02` = risk 2% of capital per trade. With SL=8%: invests 25% of capital, reserves 75%. Reduces drawdown but also reduces gains |
 
 **Interaction between parameters:**
 - `stop_loss_pct` + `trailing_stop_pct` can both be active — whichever triggers first exits the position
 - `risk_per_trade` needs `stop_loss_pct > 0` to compute the fraction; without SL it has no effect
 - `max_drawdown_pct` is cumulative across all trades — once tripped, the strategy stops trading even if equity recovers
-- Stop loss and trailing stop are checked **before** strategy signals each candle — they take priority over strategy exits
+- A signal is computed at the close of a candle and filled at the open of the next one. Stop loss and trailing stop are then checked inside every candle, entry candle included
+- The nearest exit level is hit first; a level already passed at the open is filled at the open. Trailing stops use the peak known before the candle opened, then the candle's own peak
 - All stops execute with slippage and taker fee
 
 ### Walk-Forward Validation
@@ -258,7 +260,7 @@ GENERATION_API_KEY=   # API key for AI strategy generation (optional)
 
 | Strategy | File | Description |
 |----------|------|-------------|
-| **RSI-MACD Trend Ride** | `rsi-macd-trend-ride.json` | RSI oversold + MACD positive entry, RSI > 80 exit ★ BEST |
+| **RSI-MACD Trend Ride** | `rsi-macd-trend-ride.json` | RSI oversold + MACD positive entry, RSI > 80 exit |
 | **Turtle** | `turtle.json` | 200-period Donchian breakout + trailing stop exit (`_type` aliasing) |
 | **Supertrend Pullback Momentum** | `supertrend-pullback-momentum.json` | Supertrend dip buyer + RSI pullback + MACD + ADX |
 | **Supertrend** | `supertrend.json` | ATR-based trend-following |
@@ -281,7 +283,7 @@ GENERATION_API_KEY=   # API key for AI strategy generation (optional)
 | **Elder Impulse** | `elder-impulse.json` | Elder Ray bull/bear power + EMA trend + ADX |
 | **DPO RSI Pullback** | `dpo-rsi-pullback.json` | DPO cycle detection + RSI pullback + close > Supertrend |
 | **Adaptive Momentum Reversal** | `adaptive-momentum-reversal.json` | Asymmetric long/short with 2x leverage: contrarian RSI+MACD bottoms + trend-following Supertrend+MACD+ADX shorts |
-| **Trend Momentum Rider** | `trend-momentum-rider.json` | Supertrend + MACD momentum filter, patient Supertrend-only exit ★ NEW CHAMPION |
+| **Trend Momentum Rider** | `trend-momentum-rider.json` | Supertrend + MACD momentum filter, patient Supertrend-only exit |
 
 The registry (`src/strategies/registry.ts`) discovers JSON files from `strategies/` — no builtin factories, no pattern matching. Each returns `Signal = 'buy' | 'sell' | 'short' | 'cover'`.
 
@@ -327,10 +329,10 @@ The registry (`src/strategies/registry.ts`) discovers JSON files from `strategie
 - Each worker receives `maxArraySize` computed dynamically from interval, plus per-strategy `stop_loss_pct`, `trailing_stop_pct`, `max_drawdown_pct`, `risk_per_trade`
 - Each run creates `db/{runId}/` with results as `{pair}_{interval}_{strategy}_{start}_{end}.json`
 - `runId` is an auto-generated timestamp (`YYYYMMDD_HHmmss`) — concurrent runs never collide
-- **Simulation features**: funding fees (8h periods, erodes margin for liquidation), liquidation detection (intra-candle via high/low, accounts for funding), stop loss, trailing stop, slippage, maker/taker fee split, circuit breaker (drawdown-based), risk-per-trade position sizing (with reserve capital), separate long/short trade metrics, Buy & Hold benchmark (alpha), drawdown duration analysis, MAE/MFE tracking (including on liquidations), statistical significance (t-test), Monte Carlo simulation (1000 iterations, percentage-based returns), sensitivity analysis (fees 2x / slippage 2x impact)
+- **Simulation features**: funding fees (8h periods, erodes margin for liquidation), liquidation detection (intra-candle via high/low, accounts for funding), stop loss, trailing stop, slippage, maker/taker fee split, circuit breaker (drawdown-based), risk-per-trade position sizing (with reserve capital), separate long/short trade metrics, Buy & Hold benchmark (alpha), drawdown duration analysis, MAE/MFE tracking (including on liquidations), statistical significance (one-tailed Student test), Monte Carlo simulation (1000 seeded bootstrap draws of percentage returns), sensitivity analysis (actual fees 2x / slippage 2x impact)
 - **Walk-forward validation**: optional train/test date split via `walkForward.trainRatio` — each date range is split, only test period results are kept
 - **Data validation**: candles validated on fetch and cache read (NaN, non-positive prices, OHLC consistency, duplicate/out-of-order timestamps filtered)
-- **Metrics**: Sharpe (annualized), Sortino (downside-only denominator), Calmar (uses peak at max drawdown), Recovery Factor, Expectancy, MAE/MFE ratio, max consecutive wins/losses, long/short breakdown, funding paid, sensitivity (returnIfFees2x, returnIfSlippage2x)
+- **Metrics**: Max drawdown on the mark-to-market account at every close, Sharpe and Sortino of per-candle returns annualized with √(candles per year), Calmar (CAGR / max drawdown), Recovery Factor, Expectancy, MAE/MFE ratio, max consecutive wins/losses, long/short breakdown, funding paid, sensitivity (returnIfFees2x, returnIfSlippage2x)
 - Report generated as `reports/report_<timestamp>.html` (unique per run, no overwrite) with:
   - **Category comparison cards** (best Long-Only vs best Shorting side by side, with benchmark comparison)
   - **Filter buttons** (All / Long-Only / Shorting) to toggle rankings and averages tables
@@ -352,7 +354,7 @@ type Position = 'buy' | 'sell' | 'short'
 type Signal = 'buy' | 'sell' | 'short' | 'cover' // in strategies/types.ts
 type ResolvedStrategy = { fn: StrategyFn, leverage: number }  // returned by getStrategy()
 type CandleStick = { open, high, close, low, volume, time }
-type LastPosition = { date, type, price, capital, assets, tradeProfit? }
+type LastPosition = { date, type, price, capital, assets, tradeProfit?, fee?, reserve? }
 type DbSchema = { version, initialParameters, historicPosition, position, ...metrics,
                   longTrades?, shortTrades?, longWins?, shortWins?, longProfit?, shortProfit?, totalFundingPaid?,
                   sortino?, calmarRatio?, recoveryFactor?, avgWin?, avgLoss?, maxConsecutiveWins?, maxConsecutiveLosses?, expectancy?,
@@ -383,15 +385,16 @@ When creating or reviewing strategies, apply these proven insights:
 - **Chandelier exit as trailing stop** — cuts profits too early. Prefer `atrTrailingStop` or Supertrend.
 
 ### Design Principles
-- **Simple > Complex**: best strategy (249% profit) has 2 buy + 1 sell condition.
-- **Rare signals win**: 9 trades in 4 years but catches exact bottoms.
+- **No strategy here is proven**: with `config.json` (6h, 2022-03 to 2026-03, ETH and SOL), 14 of 52 runs end in profit and none is significant (`pValue < 0.05`). Read the points below as hypotheses.
+- **Simple > Complex**: 2 buy + 1 sell condition. Fewer rules overfit less.
+- **Rare signals prove nothing**: 9 trades in 4 years can show a large profit by luck. Aim for 30+ trades.
 - **ADX > 20** filters out ranging/choppy markets.
 - **6h often outperforms 4h** for long-term strategies (filters intraday whipsaws).
 - **Buy-the-dip in uptrend**: Supertrend UP + RSI pullback + MACD positive.
 - **Let winners run**: tight sell conditions kill great entries.
 
 ### Overfitting Warning
-- **No walk-forward / out-of-sample framework**: all backtests run on the full date range. If you tune `stop_loss_pct`, `trailing_stop_pct`, or indicator parameters to maximize returns on a single period, results will be overfit and likely fail on new data.
+- **No parameter search**: `walkForward` only drops the first part of each range, and nothing is fitted on it. If you tune `stop_loss_pct`, `trailing_stop_pct`, or indicator parameters to maximize returns on a single period, results will be overfit and likely fail on new data.
 - **Mitigation**: always validate promising strategies on a **different date range or symbol** before trusting the results. For example, optimize on 2022-2024, validate on 2024-2026.
 - **Multiple comparison risk**: testing 23 strategies × multiple timeframes produces ~100+ results. Some will look good by chance. Look for strategies that are significant (`pValue < 0.05`) AND have a logical edge — not just high returns.
 - **Timeframe auto-scaling reduces overfitting**: indicator periods are not tuned per timeframe, which forces generalization. This is a deliberate design choice.
@@ -417,9 +420,9 @@ When creating or reviewing strategies, apply these proven insights:
 - **Immutability**: always create new objects, never mutate
 - **No `console.log`**: use `logger` from `./logger` (winston)
 - **Database** is a plain `fs.readFileSync`/`writeFileSync` JSON store (`src/database.ts`), no external DB dependency
-- **Data fetching** uses `binance-historical` package to download OHLCV klines
+- **Data fetching** uses `binance-historical` package to download OHLCV klines (closed candles only, end date exclusive). Empty answers are not cached
 - **Data validation** (`src/data.ts`): candles validated on fetch and cache read — NaN/non-positive prices skipped, OHLC consistency auto-fixed, duplicate/out-of-order timestamps filtered
-- **NaN guard in strategy engine**: condition evaluation rejects NaN values explicitly (prevents silent false evaluations)
+- **NaN guard in strategy engine**: condition evaluation rejects NaN values explicitly. Indicators output NaN while warming up, never 0: `close > 0` would be a phantom signal
 - **Validation**: Config validated at startup via Zod (`src/schemas/config.ts`). Strategy JSON validated structurally via Zod (`src/schemas/strategy.ts`) + semantically in `engine.ts` (catalog existence, field resolution)
 
 ### Code Quality Rules (Biome-enforced)
