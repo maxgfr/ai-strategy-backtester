@@ -22,11 +22,17 @@ const STRATEGY = {
   sell: { mode: 'all', conditions: [['rsi', '>', 70]] },
 }
 
+const KEY = ['synthetic', 'credential', 'for', 'tests'].join('-')
+
 /** The AI endpoint is a local stub: no key, no spending. */
 describe('generate-strategy', () => {
   let dir: string
   let server: Server
   let status = 200
+  let requests = 0
+  let echo = false
+  let padding = ''
+  let output = ''
   let answer = ''
 
   beforeEach(async () => {
@@ -34,8 +40,17 @@ describe('generate-strategy', () => {
     answer = `Here it is:\n\`\`\`json\n${JSON.stringify(STRATEGY)}\n\`\`\``
     dir = mkdtempSync(join(tmpdir(), 'generate-'))
     mkdirSync(join(dir, 'strategies'))
-    server = createServer((_request, response) => {
+    requests = 0
+    echo = false
+    server = createServer((request, response) => {
+      requests++
       response.writeHead(status, { 'content-type': 'application/json' })
+      if (echo) {
+        // Like a gateway that answers with the request it refused
+        const { authorization } = request.headers
+        response.end(JSON.stringify({ padding, authorization }))
+        return
+      }
       response.end(
         JSON.stringify({ choices: [{ message: { content: answer } }] }),
       )
@@ -65,19 +80,48 @@ describe('generate-strategy', () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
-  const generate = () =>
+  const generate = (description = 'buy the dip') =>
     new Promise<number | null>((done) => {
-      spawn(
+      output = ''
+      const child = spawn(
         process.execPath,
-        ['--import', import.meta.resolve('tsx'), GENERATE, 'buy the dip'],
+        ['--import', import.meta.resolve('tsx'), GENERATE, description],
         {
           cwd: dir,
-          env: { ...process.env, GENERATION_API_KEY: 'stub' },
-          stdio: 'ignore',
+          env: { ...process.env, GENERATION_API_KEY: KEY },
+          stdio: ['ignore', 'pipe', 'pipe'],
         },
-      ).on('exit', done)
+      )
+      for (const stream of [child.stdout, child.stderr]) {
+        stream.on('data', (chunk) => {
+          output += chunk
+        })
+      }
+      child.on('close', done)
     })
   const target = () => join(dir, 'strategies', 'stub-strategy.json')
+
+  it('never logs the key that an error message repeats', async () => {
+    status = 401
+    echo = true
+    // The second one puts the cut of a long message inside the key
+    for (const length of [0, 960]) {
+      padding = 'x'.repeat(length)
+      expect(await generate()).toBe(1)
+      const log = readFileSync(join(dir, 'all.log'), 'utf-8')
+      expect(output).toContain('API error 401')
+      for (const text of [output, log]) {
+        expect(text).not.toContain(KEY)
+        expect(text).not.toContain(KEY.slice(0, 12))
+      }
+    }
+  })
+
+  it('refuses an option before it calls the API', async () => {
+    expect(await generate('--dry-run')).toBe(2)
+    expect(output).toContain('Unknown option --dry-run')
+    expect(requests).toBe(0)
+  })
 
   it('saves a valid strategy', async () => {
     expect(await generate()).toBe(0)

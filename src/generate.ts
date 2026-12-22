@@ -2,10 +2,11 @@ import { existsSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import 'dotenv/config'
 import { loadConfig } from './config'
-import { logger } from './logger'
+import { logger, redactSecrets } from './logger'
 import { catalog } from './strategies/custom/catalog'
 import { validateStrategy } from './strategies/custom/engine'
 import type { CustomStrategyDef } from './strategies/custom/types'
+import { getErrorMessage } from './utils'
 
 function buildCatalogDescription(): string {
   const lines: string[] = []
@@ -171,7 +172,9 @@ async function generateStrategy(description: string): Promise<void> {
 
   if (!response.ok) {
     const body = await response.text()
-    logger.error(`API error ${response.status}: ${body}`)
+    logger.error(
+      `API error ${response.status}: ${redactSecrets(body).slice(0, 1000)}`,
+    )
     process.exit(1)
   }
 
@@ -220,6 +223,13 @@ async function generateStrategy(description: string): Promise<void> {
 }
 
 const args = process.argv.slice(2)
+const option = args.find((arg) => arg.startsWith('--'))
+if (option) {
+  logger.error(
+    `Unknown option ${option}: this command takes a description only`,
+  )
+  process.exit(2)
+}
 const description = args.join(' ')
 if (!description) {
   logger.error(
@@ -228,4 +238,7 @@ if (!description) {
   process.exit(1)
 }
 
-generateStrategy(description)
+generateStrategy(description).catch((error: unknown) => {
+  logger.error(getErrorMessage(error))
+  process.exit(1)
+})
