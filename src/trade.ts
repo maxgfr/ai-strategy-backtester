@@ -12,8 +12,14 @@ const openPosition = (
 ): void => {
   const lastPosition = db.get('position')
   const invested = lastPosition.capital * fraction
-  // The exchange charges the whole position, borrowed part included
-  const fee = fees * invested * leverage
+  // Spot: everything is traded, and the fee is taken from what was bought.
+  // Perpetual: the fee is due on the position itself, borrowed part included,
+  // and leaves the margin: position = (invested - fees * position) * leverage
+  const traded =
+    type === 'buy' && leverage === 1
+      ? invested
+      : (invested * leverage) / (1 + fees * leverage)
+  const fee = fees * traded
   const capital = invested - fee
   if (capital <= 0) return
   const position = {

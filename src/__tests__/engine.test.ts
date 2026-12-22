@@ -5,21 +5,22 @@ import { runBacktest, type SimulationOptions } from '../simulation'
 import { catalog } from '../strategies/custom/catalog'
 import { createCustomStrategy } from '../strategies/custom/engine'
 import type { Signal, StrategyFn } from '../strategies/types'
-import type { CandleStick, DbSchema } from '../types'
+import { getTimeframeMinutes } from '../timeframes'
+import type { BinanceInterval, CandleStick, DbSchema } from '../types'
 
 const START = Date.UTC(2024, 0, 1) / 1000
 const FOUR_HOURS = 4 * 3600
 
 type Ohlc = [open: number, high: number, low: number, close: number]
 const flat = (price: number): Ohlc => [price, price, price, price]
-const toCandles = (rows: Ohlc[]): CandleStick[] =>
+const toCandles = (rows: Ohlc[], step = FOUR_HOURS): CandleStick[] =>
   rows.map(([open, high, low, close], i) => ({
     open,
     high,
     low,
     close,
     volume: 1000,
-    time: START + i * FOUR_HOURS,
+    time: START + i * step,
   }))
 
 const NO_COSTS: SimulationOptions = {
@@ -35,8 +36,9 @@ function backtest(
   rows: Ohlc[],
   signals: Record<number, Signal> | StrategyFn,
   opts: Partial<SimulationOptions> = {},
+  interval: BinanceInterval = '4h',
 ): DbSchema {
-  const data: DbSchema = buildDbModel('TESTUSDT', '4h')
+  const data: DbSchema = buildDbModel('TESTUSDT', interval)
   const db: IDatabase = {
     get: (key) => data[key],
     set: (key, value) => {
@@ -49,7 +51,8 @@ function backtest(
     typeof signals === 'function'
       ? signals
       : (window) => signals[window.length - 1] ?? null
-  runBacktest(toCandles(rows), strategy, db, 1000, '4h', {
+  const candles = toCandles(rows, getTimeframeMinutes(interval) * 60)
+  runBacktest(candles, strategy, db, 1000, interval, {
     ...NO_COSTS,
     ...opts,
   })
@@ -163,6 +166,51 @@ describe('stops', () => {
     expect(result.historicPosition[1].price).toBe(90)
   })
 
+  it('moves a long trailing stop with a favorable opening gap', () => {
+    const result = backtest(
+      [flat(100), flat(100), [150, 150, 80, 85], flat(85)],
+      { 0: 'buy' },
+      { trailingStopPct: 0.1 },
+    )
+    // 1000 / 100 = 10 units. The open is a peak: 150 * 0.9 = 135, not 100 * 0.9
+    // 10 * 135 = 1350
+    expect(result.historicPosition[1].price).toBeCloseTo(135, 9)
+    expect(result.lastPositionMoney).toBeCloseTo(1350, 9)
+    // Best move seen: (150 - 100) / 100
+    expect(result.avgMFE).toBe(50)
+  })
+
+  it('moves a short trailing stop with a favorable opening gap', () => {
+    const result = backtest(
+      [flat(100), flat(100), [50, 120, 50, 115], flat(115)],
+      { 0: 'short' },
+      { trailingStopPct: 0.1 },
+    )
+    // 10 units sold at 100. The open is a trough: 50 * 1.1 = 55, not 100 * 1.1
+    // 1000 + 10 * (100 - 55) = 1450
+    expect(result.historicPosition[1].price).toBeCloseTo(55, 9)
+    expect(result.lastPositionMoney).toBeCloseTo(1450, 9)
+  })
+
+  it('keeps the position when a gap is not given back', () => {
+    const result = backtest(
+      [flat(100), flat(100), [150, 160, 140, 155], flat(155)],
+      { 0: 'buy' },
+      { trailingStopPct: 0.2 },
+    )
+    // Stop at 150 * 0.8 = 120 then 160 * 0.8 = 128, low of 140: sold at the end
+    expect(result.historicPosition[1].price).toBe(155)
+  })
+
+  it('moves the trailing stop with the gap of the last candle too', () => {
+    const result = backtest(
+      [flat(100), flat(100), [150, 150, 80, 85]],
+      { 0: 'buy' },
+      { trailingStopPct: 0.1 },
+    )
+    expect(result.historicPosition[1].price).toBeCloseTo(135, 9)
+  })
+
   it('lets a stop trigger before the liquidation price behind it', () => {
     const result = backtest(
       [flat(100), flat(100), [100, 100, 85, 88], flat(88)],
@@ -218,13 +266,75 @@ describe('position sizing', () => {
     expect(result.historicPosition[1].capital).toBeCloseTo(980, 9)
   })
 
-  it('charges the entry fee on the borrowed part too', () => {
+  // The position P and its fee share the 1000: P = (1000 - fee * P) * leverage
+  it.each([
+    // P = 1000 * 5 / (1 + 0.01 * 5) = 4761.9048, fee 1% = 47.6190
+    { side: 'buy', leverage: 5, fee: 0.01, position: 4761.9048, paid: 47.619 },
+    // P = 1000 * 100 / (1 + 0.005 * 100) = 66666.6667, fee 0.5% = 333.3333
+    {
+      side: 'buy',
+      leverage: 100,
+      fee: 0.005,
+      position: 66666.6667,
+      paid: 333.3333,
+    },
+    {
+      side: 'short',
+      leverage: 100,
+      fee: 0.005,
+      position: 66666.6667,
+      paid: 333.3333,
+    },
+    // P = 1000 / 1.01 = 990.0990, fee 1% = 9.9010
+    { side: 'short', leverage: 1, fee: 0.01, position: 990.099, paid: 9.901 },
+  ] as const)('charges the entry fee on the position itself: $side at $leverage x', ({
+    side,
+    leverage,
+    fee,
+    position,
+    paid,
+  }) => {
+    const result = backtest(
+      [flat(100), flat(100), flat(100)],
+      { 0: side },
+      { leverage, makerFee: fee },
+    )
+    const [entry] = result.historicPosition
+    expect(entry.assets * 100).toBeCloseTo(position, 3)
+    expect(entry.fee).toBeCloseTo(paid, 3)
+    expect(result.lastPositionMoney).toBeCloseTo(1000 - paid, 3)
+  })
+
+  it('charges the same rule at the exit, on the reserve never', () => {
     const result = backtest(
       [flat(100), flat(100), flat(100)],
       { 0: 'buy' },
-      { leverage: 5, makerFee: 0.01 },
+      {
+        leverage: 2,
+        makerFee: 0.01,
+        takerFee: 0.01,
+        stopLossPct: 0.1,
+        riskPerTrade: 0.1,
+      },
     )
-    expect(result.lastPositionMoney).toBeCloseTo(950, 9)
+    // Invested 0.1 / (0.1 * 2) = half: 500. P = 500 * 2 / 1.02 = 980.3922
+    // Entry fee 9.8039 and exit fee 9.8039: 1000 - 19.6078 = 980.3922
+    expect(result.historicPosition[0].fee).toBeCloseTo(9.8039, 4)
+    expect(result.historicPosition[1].fee).toBeCloseTo(9.8039, 4)
+    expect(result.lastPositionMoney).toBeCloseTo(980.3922, 4)
+  })
+
+  it('takes the fee of a spot purchase from what was bought', () => {
+    const result = backtest(
+      [flat(100), flat(100), flat(100)],
+      { 0: 'buy' },
+      { makerFee: 0.01 },
+    )
+    // 1000 is traded: 1% = 10, and 990 / 100 = 9.9 units are left
+    expect(result.historicPosition[0].fee).toBeCloseTo(10, 9)
+    expect(result.historicPosition[0].assets).toBeCloseTo(9.9, 9)
+    // Same rule as Buy & Hold: buying once and holding cannot beat it
+    expect(result.alpha).toBe(0)
   })
 })
 
@@ -246,6 +356,55 @@ describe('account metrics', () => {
     const result = backtest(rows, signals, opts)
     expect(result.totalFundingPaid).toBe(4)
     expect(result.lastPositionMoney).toBeCloseTo(996, 9)
+  })
+
+  it.each([
+    // Bought on Jan 2 at 00:00, sold on Jan 3 just before 00:00: 08:00 and 16:00
+    // 1000 * 2 / 100 = 20 units, 20 * 100 * 0.1% = 2 each time
+    { name: 'leveraged long', side: 'buy', leverage: 2, days: 2, cost: 4 },
+    // 10 units: 1 each time
+    { name: 'short', side: 'short', leverage: 1, days: 2, cost: 2 },
+    // One more day: 08:00, 16:00, 00:00, then 08:00 and 16:00
+    { name: 'two days', side: 'buy', leverage: 2, days: 3, cost: 10 },
+    // Spot pays no funding
+    { name: 'spot long', side: 'buy', leverage: 1, days: 2, cost: 0 },
+  ] as const)('charges the funding of the last day: $name', ({
+    side,
+    leverage,
+    days,
+    cost,
+  }) => {
+    const result = backtest(
+      Array.from({ length: days }, () => flat(100)),
+      { 0: side },
+      { leverage, fundingRate: 0.001 },
+      '1d',
+    )
+    expect(result.totalFundingPaid).toBe(cost)
+    expect(result.lastPositionMoney).toBeCloseTo(1000 - cost, 9)
+    // The trade itself carries the cost
+    expect(result.historicPosition[1].tradeProfit).toBeCloseTo(-cost, 9)
+  })
+
+  it.each([
+    // The last candle runs from 04:00 to 08:00: sold just before the funding
+    { interval: '4h', rows: 2, cost: 0 },
+    // From 08:00, bought there, to 16:00: idem
+    { interval: '8h', rows: 2, cost: 0 },
+    // From 12:00 to 00:00: 16:00 only
+    { interval: '12h', rows: 2, cost: 2 },
+  ] as const)('counts the funding inside the last $interval candle', ({
+    interval,
+    rows,
+    cost,
+  }) => {
+    const result = backtest(
+      Array.from({ length: rows }, () => flat(100)),
+      { 0: 'buy' },
+      { leverage: 2, fundingRate: 0.001 },
+      interval,
+    )
+    expect(result.totalFundingPaid).toBe(cost)
   })
 
   it('refuses an empty history', () => {

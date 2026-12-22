@@ -38,6 +38,16 @@ describe('risk metrics, checked by hand', () => {
     expect(result.recoveryFactor).toBe(0.81)
   })
 
+  it('recovery factor uses the largest loss of money, not of percentage', () => {
+    // 100 to 50 loses 50 (50%), 1000 to 800 loses 200 (20%)
+    // Profit 1100 - 100 = 1000, and 1000 / 200 = 5
+    const equity = [100, 50, 1000, 800, 1100]
+    expect(computeRiskRatios(equity, YEAR / 4).recoveryFactor).toBe(5)
+    const { maxDrawdown, maxDrawdownAmount } = computeDrawdown(equity)
+    expect(maxDrawdown).toBe(0.5)
+    expect(maxDrawdownAmount).toBe(200)
+  })
+
   it('Calmar compounds: 21% in two years is 10% a year', () => {
     // Drawdown 121 → 96.8 → 121 is 20%
     const result = computeRiskRatios([100, 121, 96.8, 121], (2 * YEAR) / 3)

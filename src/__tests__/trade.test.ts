@@ -211,10 +211,10 @@ describe('leverage', () => {
     executeBuy(100, new Date('2023-01-01'), db, 0.0026, 2)
 
     expect(db.data.position.type).toBe('buy')
-    // The fee is charged on the whole 20000 position: 20000 * 0.0026 = 52
-    expect(db.data.position.capital).toBeCloseTo(9948, 6)
-    // assets = 9948 * 2 / 100
-    expect(db.data.position.assets).toBeCloseTo(198.96, 6)
+    // Position: 10000 * 2 / (1 + 0.0026 * 2) = 19896.5380, fee 0.26% = 51.7310
+    expect(db.data.position.fee).toBeCloseTo(51.731, 3)
+    expect(db.data.position.capital).toBeCloseTo(9948.269, 3)
+    expect(db.data.position.assets).toBeCloseTo(198.96538, 5)
   })
 
   test('executeSell with 2x leverage amplifies profit', () => {

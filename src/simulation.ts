@@ -210,14 +210,15 @@ type IntraCandleExit = {
  * First exit level the market reaches inside a candle.
  *
  * A candle does not tell whether its high or its low came first, so levels known
- * before the candle opened are tested first, nearest first, and the trailing stop
- * only then follows this candle's own extreme. A level already passed at the open
+ * at the open are tested first, nearest first, and the trailing stop only then
+ * follows this candle's own extreme. The open itself is known: a favorable gap
+ * moves the trailing stop before anything else. A level already passed at the open
  * is filled at the open: the market never traded at the level itself.
  */
 function findIntraCandleExit(
   position: LastPosition,
   candle: CandleStick,
-  extreme: number,
+  previousExtreme: number,
   funding: number,
   opts: SimulationOptions,
 ): { exit?: IntraCandleExit; extreme: number } {
@@ -227,6 +228,7 @@ function findIntraCandleExit(
   const reached = (price: number, level: number) => side * (level - price) >= 0
   const nearest = isLong ? Math.max : Math.min
   const worst = isLong ? Math.min : Math.max
+  const extreme = nearest(previousExtreme, candle.open)
 
   const levels: number[] = []
   if (opts.stopLossPct !== undefined) {
@@ -349,6 +351,15 @@ export function runBacktest(
     mfe = 0
     funding = 0
   }
+  /** Perpetuals only: leverage or short */
+  const payFunding = (price: number, from: number, to: number) => {
+    const held = db.get('position')
+    if (held.type === 'sell' || (held.type === 'buy' && leverage === 1)) return
+    const periods = countFundingPeriods(from, to)
+    const fee = held.assets * price * fundingRate * periods
+    funding += fee
+    totalFundingPaid += fee
+  }
   const close = (price: number, date: Date) => {
     const position = db.get('position')
     const isLong = position.type === 'buy'
@@ -364,18 +375,8 @@ export function runBacktest(
     const candle = historic[i]
     const date = new Date(candle.time * 1000)
 
-    // === Funding due since the previous open (perpetuals only: leverage or short) ===
-    const held = db.get('position')
-    if (
-      fundingRate > 0 &&
-      i > 0 &&
-      (held.type === 'short' || (held.type === 'buy' && leverage > 1))
-    ) {
-      const periods = countFundingPeriods(historic[i - 1].time, candle.time)
-      const fee = held.assets * candle.open * fundingRate * periods
-      funding += fee
-      totalFundingPaid += fee
-    }
+    // === Funding due since the previous open ===
+    if (i > 0) payFunding(candle.open, historic[i - 1].time, candle.time)
 
     // === Fill the signal of the previous close at this open ===
     if (pending === 'buy' || pending === 'short') {
@@ -409,7 +410,12 @@ export function runBacktest(
       } else {
         trackExcursion(position, candle.low)
         trackExcursion(position, candle.high)
-        if (i === historic.length - 1) close(candle.close, date)
+        if (i === historic.length - 1) {
+          // Sold at the close, just before the next candle would have opened
+          const closeTime = candle.time + getTimeframeMinutes(interval) * 60 - 1
+          payFunding(candle.close, candle.time, closeTime)
+          close(candle.close, date)
+        }
       }
       position = db.get('position')
     }

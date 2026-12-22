@@ -8,7 +8,7 @@ export const UNBOUNDED = 9999
 export type Drawdown = {
   /** Largest peak-to-trough loss, as a fraction of the peak */
   maxDrawdown: number
-  /** The same loss in quote currency */
+  /** Largest loss in quote currency: not always the same one */
   maxDrawdownAmount: number
   /** Longest, average and longest recovered time under a previous peak, in candles */
   longest: number
@@ -46,10 +46,8 @@ export function computeDrawdown(equity: number[]): Drawdown {
     }
     underWater = true
     const drawdown = (peak - equity[i]) / peak
-    if (drawdown > maxDrawdown) {
-      maxDrawdown = drawdown
-      maxDrawdownAmount = peak - equity[i]
-    }
+    maxDrawdown = Math.max(maxDrawdown, drawdown)
+    maxDrawdownAmount = Math.max(maxDrawdownAmount, peak - equity[i])
   }
   // Never recovered: the drawdown lasts until the end of the data
   if (underWater) record(equity.length - 1 - peakIndex)
@@ -76,7 +74,7 @@ export type RiskRatios = {
  * - Sortino: mean / root mean square of the negative returns, over all candles
  *   (both annualized with the square root of the candles in a year)
  * - Calmar: compound annual growth rate / maximum drawdown
- * - Recovery factor: net profit / maximum drawdown, in quote currency
+ * - Recovery factor: net profit / largest drawdown in quote currency
  */
 export function computeRiskRatios(
   equity: number[],
