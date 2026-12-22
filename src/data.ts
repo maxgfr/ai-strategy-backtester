@@ -64,7 +64,10 @@ export const readAndLoadData = async (
   endDate: Date,
   fileOutputName: string,
 ): Promise<Array<CandleStick>> => {
-  if (!fs.existsSync(fileOutputName)) {
+  const cached = fs.existsSync(fileOutputName)
+    ? readJsonData(fileOutputName)
+    : []
+  if (cached.length === 0) {
     logger.info(
       `Data file not found, downloading ${pair} ${interval} from ${startDate.toISOString()} to ${endDate.toISOString()}`,
     )
@@ -78,6 +81,8 @@ export const readAndLoadData = async (
       time: Math.floor(k.openTime / 1000),
     }))
     const validated = validateCandles(candles)
+    // An empty answer is not cached: the pair may be listed by the next run
+    if (validated.length === 0) return validated
     const dir = path.dirname(fileOutputName)
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true })
@@ -88,5 +93,5 @@ export const readAndLoadData = async (
     )
     return validated
   }
-  return readJsonData(fileOutputName)
+  return cached
 }

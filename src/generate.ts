@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs'
+import { existsSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import 'dotenv/config'
 import { loadConfig } from './config'
@@ -113,8 +113,8 @@ ${buildCatalogDescription()}
 
 ## Design Tips
 
-- Simple > Complex: best strategy has 2 buy + 1 sell condition, not 6+6.
-- Rare signals win: RSI < 35 + MACD > 0 = only 9 trades in 4 years but 249% profit.
+- Simple > Complex: 2 buy + 1 sell condition, not 6+6. Fewer rules overfit less.
+- Rare signals prove nothing: 9 trades in 4 years can show a large profit by luck. Aim for 30+ trades.
 - ADX > 20 filters out ranging/choppy markets.
 - Buy-the-dip in uptrend works well: Supertrend UP + RSI pullback + MACD positive.
 - Let winners run: tight sell conditions kill great entries.
@@ -203,6 +203,12 @@ async function generateStrategy(description: string): Promise<void> {
   }
 
   const outPath = resolve(process.cwd(), 'strategies', `${def.name}.json`)
+  if (existsSync(outPath)) {
+    logger.error(
+      `Strategy "${def.name}" already exists: ${outPath}. Rename or remove it, or ask for another name.`,
+    )
+    process.exit(1)
+  }
   writeFileSync(outPath, JSON.stringify(def, null, 2), 'utf-8')
   logger.info(`Strategy saved to ${outPath}`)
   logger.info(`Name: ${def.name}`)

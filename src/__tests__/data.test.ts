@@ -1,8 +1,11 @@
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { afterEach, beforeEach, describe, expect, test } from 'vitest'
-import { readJsonData } from '../data'
+import { getKline } from 'binance-historical'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { readAndLoadData, readJsonData } from '../data'
 import type { CandleStick } from '../types'
+
+vi.mock('binance-historical', () => ({ getKline: vi.fn() }))
 
 const TEST_DIR = resolve(import.meta.dirname, '../../tmp/test-data')
 
@@ -49,5 +52,62 @@ describe('readJsonData', () => {
 
   test('throws on non-existent file', () => {
     expect(() => readJsonData(resolve(TEST_DIR, 'nope.json'))).toThrow()
+  })
+})
+
+describe('readAndLoadData', () => {
+  const load = (file: string) =>
+    readAndLoadData(
+      '4h',
+      'BTCUSDT',
+      new Date('2024-01-01'),
+      new Date('2024-01-02'),
+      file,
+    )
+
+  test('does not cache an empty answer', async () => {
+    const filePath = resolve(TEST_DIR, 'empty.json')
+    vi.mocked(getKline).mockResolvedValue([])
+    expect(await load(filePath)).toEqual([])
+    expect(existsSync(filePath)).toBe(false)
+  })
+
+  test('downloads again when an older run cached an empty answer', async () => {
+    const filePath = resolve(TEST_DIR, 'stale.json')
+    writeFileSync(filePath, '[]')
+    vi.mocked(getKline).mockResolvedValue([
+      {
+        openTime: 1704067200000,
+        open: '100',
+        high: '110',
+        low: '90',
+        close: '105',
+        volume: '7',
+        closeTime: 1704081599999,
+        quoteAssetVolume: '700',
+        trades: 3,
+        takerBaseAssetVolume: '1',
+        takerQuoteAssetVolume: '100',
+        ignored: '0',
+      },
+    ])
+    expect(await load(filePath)).toEqual([
+      {
+        open: 100,
+        high: 110,
+        low: 90,
+        close: 105,
+        volume: 7,
+        time: 1704067200,
+      },
+    ])
+    expect(readJsonData(filePath)).toHaveLength(1)
+  })
+
+  test('lets a download failure through without caching anything', async () => {
+    const filePath = resolve(TEST_DIR, 'failed.json')
+    vi.mocked(getKline).mockRejectedValue(new Error('HTTP 503'))
+    await expect(load(filePath)).rejects.toThrow('HTTP 503')
+    expect(existsSync(filePath)).toBe(false)
   })
 })

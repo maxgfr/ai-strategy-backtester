@@ -2,7 +2,8 @@ import { exec } from 'node:child_process'
 import 'dotenv/config'
 import { logger } from './logger'
 import { generateReport } from './report'
-import { runSimulation } from './simulation'
+import { runSimulation, type SimulationParams } from './simulation'
+import { TIMEFRAME_MINUTES } from './timeframes'
 import type { BinanceInterval } from './types'
 
 // Usage: pnpm backtest [pair] [interval] [startDate] [endDate] [strategy] [--config path]
@@ -26,19 +27,44 @@ if (configFlagIndex !== -1) {
 
 const [pair, interval, startDateStr, endDateStr, strategy] = args
 
-const params =
-  pair && interval && startDateStr && endDateStr
-    ? {
-        pair: pair.toUpperCase(),
-        interval: interval as BinanceInterval,
-        startDate: new Date(startDateStr),
-        endDate: new Date(endDateStr),
-        strategy: strategy,
-      }
-    : undefined
+function fail(message: string): never {
+  logger.error(message)
+  process.exit(1)
+}
+
+function parseTarget(): SimulationParams | undefined {
+  if (args.length === 0) return undefined
+  // A partial target must not silently start the full matrix
+  if (!pair || !interval || !startDateStr || !endDateStr) {
+    fail('Usage: pnpm backtest [pair interval startDate endDate [strategy]]')
+  }
+  if (!(interval in TIMEFRAME_MINUTES)) {
+    fail(
+      `Unknown interval "${interval}". Use one of: ${Object.keys(TIMEFRAME_MINUTES).join(', ')}`,
+    )
+  }
+  const startDate = new Date(startDateStr)
+  const endDate = new Date(endDateStr)
+  if (!(startDate.getTime() < endDate.getTime())) {
+    fail(
+      `Invalid date range: "${startDateStr}" to "${endDateStr}". Use YYYY-MM-DD, start before end`,
+    )
+  }
+  return {
+    pair: pair.toUpperCase(),
+    interval: interval as BinanceInterval,
+    startDate,
+    endDate,
+    strategy,
+  }
+}
+
+const params = parseTarget()
 
 const totalStart = Date.now()
-const runId = await runSimulation(params, configPath)
+const runId = await runSimulation(params, configPath).catch((error: unknown) =>
+  fail(error instanceof Error ? error.message : String(error)),
+)
 
 logger.info('Generating report...')
 const reportStart = Date.now()
