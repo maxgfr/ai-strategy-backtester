@@ -58,7 +58,7 @@ src/
 ├── report.ts               # Report orchestration: load results, classify, call report-html
 ├── report-html.ts          # HTML template generation (charts, tables, filters, styling)
 ├── config.ts               # Config loader (reads config.json → flat AppConfig, defaults merging)
-├── data.ts                 # OHLCV data fetching (Binance) and caching to disk
+├── data.ts                 # OHLCV data fetching (Binance), caching to disk, date ranges and missing candles
 ├── database.ts             # Synchronous JSON file store (plain fs, no lowdb)
 ├── trade.ts                # Buy/sell/short/cover/liquidation accounting with fees, leverage and reserve
 ├── logger.ts               # Winston logger configuration
@@ -178,14 +178,16 @@ Each strategy is configured individually under `strategies.<name>`. The key must
 - `risk_per_trade` needs `stop_loss_pct > 0` to compute the fraction; without SL it has no effect
 - `max_drawdown_pct` is cumulative across all trades — once tripped, the strategy stops trading even if equity recovers
 - A signal is computed at the close of a candle and filled at the open of the next one. Stop loss and trailing stop are then checked inside every candle, entry candle included
-- The nearest exit level is hit first; a level already passed at the open is filled at the open. Trailing stops use the peak known before the candle opened, then the candle's own peak
+- The nearest exit level is hit first; a level already passed at the open is filled at the open. Trailing stops use the peak known at the open (the open itself included), then the candle's own peak
+- Entry fee: a spot purchase pays it on the whole amount, out of what was bought; a leveraged or short position pays it on the position itself (`position = invested × leverage / (1 + fee × leverage)`)
+- Funding: every 8h crossing while the position is held, those of the last candle included. A candle in which a stop or a liquidation ends the position charges none
 - All stops execute with slippage and taker fee
 
 ### Walk-Forward Validation
 
 | Field | Required | Default | Range | Description |
 |---|---|---|---|---|
-| `walkForward.enabled` | Yes (if block present) | `false` | boolean | Enable walk-forward train/test split. When enabled, each date range is split into train and test periods. Only test period results are kept |
+| `walkForward.enabled` | Yes (if block present) | `false` | boolean | Enable walk-forward train/test split. When enabled, each date range is split into train and test periods. Only the test period is replayed, without any candle from before the split |
 | `walkForward.trainRatio` | Yes (if block present) | `0.7` | 0.1–0.9 | Fraction of each date range used for training. `0.7` = first 70% is train, last 30% is test. Test period results only are saved |
 
 **`maxArraySize`** is computed dynamically per interval via `maxArraySizeForInterval()`: `max(1000, round(1000 * 240 / intervalMinutes))`. Shorter timeframes get proportionally more candles.
@@ -327,13 +329,15 @@ The registry (`src/strategies/registry.ts`) discovers JSON files from `strategie
 - **Single backtest**: `pnpm backtest PAIR INTERVAL START END STRATEGY` — runs in main process
 - **Full matrix**: `pnpm backtest` (no args) — iterates over `config.strategies` map, crosses each strategy's `timeframes` with `symbols` and `dates`, dispatches to a worker pool (`child_process.fork()`) with concurrency = CPU core count
 - Each worker receives `maxArraySize` computed dynamically from interval, plus per-strategy `stop_loss_pct`, `trailing_stop_pct`, `max_drawdown_pct`, `risk_per_trade`
-- Each run creates `db/{runId}/` with results as `{pair}_{interval}_{strategy}_{start}_{end}.json`
-- `runId` is an auto-generated timestamp (`YYYYMMDD_HHmmss`) — concurrent runs never collide
+- Each run creates `db/{runId}/` with results as `{pair}_{interval}_{strategy}_{start}_{end}.json`. A date that is not midnight UTC carries its time (`2024-10-18T1912`)
+- `runId` is an auto-generated timestamp (`YYYYMMDD_HHmmss`, then `_02`, `_03`... within the same second) — the folder is created exclusively, so concurrent runs never collide
+- Exit codes: 2 for a mistake in the command (nothing was started), 1 for a failed run or an empty report
 - **Simulation features**: funding fees (8h periods, erodes margin for liquidation), liquidation detection (intra-candle via high/low, accounts for funding), stop loss, trailing stop, slippage, maker/taker fee split, circuit breaker (drawdown-based), risk-per-trade position sizing (with reserve capital), separate long/short trade metrics, Buy & Hold benchmark (alpha), drawdown duration analysis, MAE/MFE tracking (including on liquidations), statistical significance (one-tailed Student test), Monte Carlo simulation (1000 seeded bootstrap draws of percentage returns), sensitivity analysis (actual fees 2x / slippage 2x impact)
-- **Walk-forward validation**: optional train/test date split via `walkForward.trainRatio` — each date range is split, only test period results are kept
-- **Data validation**: candles validated on fetch and cache read (NaN, non-positive prices, OHLC consistency, duplicate/out-of-order timestamps filtered)
+- **Walk-forward validation**: optional train/test date split via `walkForward.trainRatio` — each date range is split, only the test period is replayed
+- **Date ranges** (`src/data.ts`): never read a cached file without `selectRange` — the cache holds whole UTC days, and a candle counts only when it lies entirely inside `[start, end]`
+- **Data validation**: candles validated on fetch and cache read (NaN, non-positive prices, OHLC consistency, duplicate/out-of-order timestamps filtered). Missing candles are downloaded again; what Binance confirmed it does not have is kept in `data/*.gaps.json`, logged, and stored in the result (`missingCandles` / `expectedCandles`)
 - **Metrics**: Max drawdown on the mark-to-market account at every close, Sharpe and Sortino of per-candle returns annualized with √(candles per year), Calmar (CAGR / max drawdown), Recovery Factor, Expectancy, MAE/MFE ratio, max consecutive wins/losses, long/short breakdown, funding paid, sensitivity (returnIfFees2x, returnIfSlippage2x)
-- Report generated as `reports/report_<timestamp>.html` (unique per run, no overwrite) with:
+- Report generated as `reports/report_<timestamp>.html` (unique per report, no overwrite) with:
   - **Category comparison cards** (best Long-Only vs best Shorting side by side, with benchmark comparison)
   - **Filter buttons** (All / Long-Only / Shorting) to toggle rankings and averages tables
   - **Category badges**: Long-Only (green), Shorting (purple)
@@ -356,6 +360,7 @@ type ResolvedStrategy = { fn: StrategyFn, leverage: number }  // returned by get
 type CandleStick = { open, high, close, low, volume, time }
 type LastPosition = { date, type, price, capital, assets, tradeProfit?, fee?, reserve? }
 type DbSchema = { version, initialParameters, historicPosition, position, ...metrics,
+                  missingCandles?, expectedCandles?,
                   longTrades?, shortTrades?, longWins?, shortWins?, longProfit?, shortProfit?, totalFundingPaid?,
                   sortino?, calmarRatio?, recoveryFactor?, avgWin?, avgLoss?, maxConsecutiveWins?, maxConsecutiveLosses?, expectancy?,
                   buyAndHoldReturn?, buyAndHoldPct?, strategyReturn?, strategyReturnPct?, alpha?,
@@ -418,7 +423,7 @@ When creating or reviewing strategies, apply these proven insights:
 - **All simulation data** is written to `./data/` and DB state to `./db/` — both ignored by git
 - **Reports** are written to `./reports/` — also ignored by git
 - **Immutability**: always create new objects, never mutate
-- **No `console.log`**: use `logger` from `./logger` (winston)
+- **No `console.log`**: use `logger` from `./logger` (winston). It masks the API key and bearer tokens in every message; mask before cutting a text (`redactSecrets`)
 - **Database** is a plain `fs.readFileSync`/`writeFileSync` JSON store (`src/database.ts`), no external DB dependency
 - **Data fetching** uses `binance-historical` package to download OHLCV klines (closed candles only, end date exclusive). Empty answers are not cached
 - **Data validation** (`src/data.ts`): candles validated on fetch and cache read — NaN/non-positive prices skipped, OHLC consistency auto-fixed, duplicate/out-of-order timestamps filtered

@@ -16,7 +16,7 @@ Crypto strategy backtester using Binance historical data. Define trading strateg
 - **Risk-per-trade position sizing** — fractional capital allocation based on risk% / (stop_loss% × leverage), with reserve capital management
 - **Funding fees & liquidation** — realistic perpetual futures simulation with 8h funding, funding-eroded margin for liquidation detection, intra-candle liquidation
 - **Walk-forward validation** — automatic train/test date range splitting to detect overfitting
-- **Data validation** — NaN/non-positive price filtering, OHLC consistency auto-fix, duplicate timestamp removal on both fetch and cache read
+- **Data validation** — NaN/non-positive price filtering, OHLC consistency auto-fix, duplicate timestamp removal on both fetch and cache read, [missing candles](#candles-of-a-date-range) downloaded again or reported
 - **Buy & Hold benchmark** — alpha calculation (strategy return vs B&H), drawdown duration analysis, MAE/MFE tracking
 - **Advanced metrics** — annualized Sharpe/Sortino/Calmar, Recovery Factor, Expectancy, consecutive W/L, long/short breakdown, MAE/MFE ratio
 - **Sensitivity analysis** — P&L if the fees or the slippage this run paid were doubled
@@ -46,6 +46,8 @@ pnpm backtest ETHUSDT 4h 2022-01-01 2026-02-01 rsi-macd-trend-ride
 # Targeted + open report
 pnpm backtest --report ETHUSDT 4h 2022-01-01 2026-02-01 rsi-macd-trend-ride
 ```
+
+Every run keeps its own results in `db/<timestamp>/` and its own report, even when two start in the same second. A mistake in the command (unknown option, `--config` without a file, partial target) exits with code 2 before anything runs; a run that fails or that has nothing to report exits with code 1.
 
 ## Strategies
 
@@ -149,6 +151,14 @@ All settings in `config.json` with a flat format. Validated at startup via Zod.
 | `symbols` | Yes | — | Trading pairs array (e.g., `["ETHUSDT", "SOLUSDT"]`). Matrix across all strategies |
 | `dates` | Yes | — | Date ranges: `[{"start": "YYYY-MM-DD", "end": "YYYY-MM-DD"}]`. Special value `"now"` = current date |
 
+### Candles of a date range
+
+- A candle takes part when it lies entirely inside the range: opened at or after `start`, closed at or before `end`. One that a bound cuts in two is left out, because it holds prices of the other side.
+- `data/` caches whole UTC days, and the range is cut out of them on every run: a file downloaded for a longer range never brings its other candles into the test.
+- When the cache misses candles of the range, it is downloaded again. If the download fails, the run fails and the file is kept as it was.
+- Candles that Binance does not have either (before the listing of a pair, after its removal, during an outage) do not stop the run. Nothing is invented in their place: the next candle that exists follows. The log, the report and the result file (`missingCandles` out of `expectedCandles`) say how many are missing.
+- A pair without any candle in the range is skipped with a warning in the matrix, and is an error for a targeted run.
+
 **Valid timeframes:** `1m`, `3m`, `5m`, `15m`, `30m`, `1h`, `2h`, `4h`, `6h`, `8h`, `12h`, `1d`, `3d`, `1w`
 
 ### Per-Strategy Configuration (`strategies.<name>`)
@@ -166,14 +176,16 @@ All settings in `config.json` with a flat format. Validated at startup via Zod.
 - `risk_per_trade` has no effect without `stop_loss_pct`
 - `max_drawdown_pct` is cumulative — once tripped, no more trades even if equity recovers
 - Stops are checked inside each candle, entry candle included, and execute with slippage + taker fee. The nearest level is hit first: a stop loss or trailing stop comes before a liquidation price behind it, except when the candle opens past that price
-- A candle does not tell whether its high or its low came first: a trailing stop known before the candle opened is tested before the candle's own high (low for a short) moves it
+- A candle does not tell whether its high or its low came first: a trailing stop known before the candle opened is tested before the candle's own high (low for a short) moves it. The opening price is known: a favorable gap moves the stop first
+- The entry fee of a spot purchase (a long without leverage) is charged on the whole amount and taken from what was bought. With leverage, or for a short, it is charged on the position itself and leaves the margin: `position = invested × leverage / (1 + fee × leverage)`
+- Funding is due at 00:00, 08:00 and 16:00 UTC for every position held at that time, up to the close of the last candle. When a stop or a liquidation ends a position inside a candle, its time is not known: the funding times inside that candle are not charged
 
 ### Other Sections
 
 | Section | Fields | Description |
 |---|---|---|
 | `defaults` | `timeframes`, `stop_loss_pct`, `trailing_stop_pct`, `max_drawdown_pct`, `risk_per_trade` | Optional defaults for all strategies. Per-strategy values override these defaults. Strategies can use `{}` to inherit all defaults |
-| `walkForward` | `enabled` (bool), `trainRatio` (0.1–0.9) | Train/test date split. Only test period results are kept |
+| `walkForward` | `enabled` (bool), `trainRatio` (0.1–0.9) | Train/test date split. Only the test period is replayed: strategies see no candle from before the split, and their indicators warm up after it |
 | `generation` | `enabled`, `model`, `baseUrl`, `maxTokens`, `temperature` (0–2) | AI strategy generation via `pnpm generate-strategy` |
 
 ### Complete Example
@@ -248,7 +260,7 @@ pnpm typecheck         # TypeScript type check
 | Sharpe | Mean / sample standard deviation of per-candle account returns × √(candles per year), risk-free rate 0 |
 | Sortino | Same, with the root mean square of negative returns over all candles |
 | Calmar | Compound annual growth rate / max drawdown |
-| Recovery factor | Net profit / max drawdown, in quote currency |
+| Recovery factor | Net profit / largest drawdown in quote currency, which may be another one than the largest in % |
 | Trade profit, win rate, profit factor, expectancy | Per closed trade, net of entry fee, exit fee, funding and slippage |
 
 Not modelled: order book depth, maintenance margin (liquidation happens when the margin reaches zero), exchange price filters and minimum order sizes.
