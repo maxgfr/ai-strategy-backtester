@@ -9,7 +9,7 @@ import {
   maxArraySizeForInterval,
   type StrategyConfig,
 } from './config'
-import { readAndLoadData } from './data'
+import { countMissing, dataFileName, findGaps, readAndLoadData } from './data'
 import { Database, type IDatabase } from './database'
 import { logger } from './logger'
 import { computeDrawdown, computeRiskRatios, UNBOUNDED } from './metrics'
@@ -25,7 +25,13 @@ import {
   executeShort,
 } from './trade'
 import type { BinanceInterval, CandleStick, LastPosition } from './types'
-import { formatTimestamp, isoDay, round } from './utils'
+import {
+  createUnique,
+  dateLabel,
+  formatTimestamp,
+  isoDay,
+  round,
+} from './utils'
 
 export type SimulationParams = {
   pair: string
@@ -49,13 +55,7 @@ type WorkerData = {
   riskPerTrade?: number
 }
 
-const dataFileName = (
-  pair: string,
-  interval: string,
-  start: Date,
-  end: Date,
-): string => `data/${pair}_${interval}_${isoDay(start)}_${isoDay(end)}.json`
-
+/** Funding times after `prevTimeSec`, up to `currTimeSec` included. */
 function countFundingPeriods(prevTimeSec: number, currTimeSec: number): number {
   const period = 8 * 3600 // 8 hours in seconds
   return Math.floor(currTimeSec / period) - Math.floor(prevTimeSec / period)
@@ -519,6 +519,7 @@ export async function runSingleSimulation(
   strategyName: string,
   config: AppConfig,
   strategyConfig?: Partial<StrategyConfig>,
+  download = true,
 ): Promise<void> {
   const { fn, leverage } = getStrategy(strategyName, interval)
   const historic = await readAndLoadData(
@@ -527,6 +528,7 @@ export async function runSingleSimulation(
     startDate,
     endDate,
     dataFileName(pair, interval, startDate, endDate),
+    download,
   )
   if (historic.length === 0) {
     throw new Error(
@@ -534,6 +536,16 @@ export async function runSingleSimulation(
     )
   }
   const db = new Database(dbPath, buildDbModel(pair, interval))
+  const now = new Date()
+  const gaps = findGaps(
+    historic,
+    interval,
+    startDate,
+    endDate < now ? endDate : now,
+  )
+  const missing = countMissing(gaps, interval)
+  db.set('missingCandles', missing)
+  db.set('expectedCandles', historic.length + missing)
   runBacktest(historic, fn, db, config.initialCapital, interval, {
     leverage,
     stopLossPct: strategyConfig?.stop_loss_pct,
@@ -610,8 +622,12 @@ async function runWorkerPool(
   )
 }
 
-function generateRunId(): string {
-  return formatTimestamp(new Date())
+/** Creates `db/<timestamp>`, a folder that no other run has. */
+function createRunFolder(): string {
+  mkdirSync('db', { recursive: true })
+  return createUnique(formatTimestamp(new Date()), (name) =>
+    mkdirSync(`db/${name}`),
+  )
 }
 
 export async function runSimulation(
@@ -620,9 +636,8 @@ export async function runSimulation(
 ): Promise<string> {
   const config = loadConfig(configPath)
   const simulationStart = Date.now()
-  const runId = generateRunId()
+  const runId = createRunFolder()
   const runFolder = `db/${runId}`
-  mkdirSync(runFolder, { recursive: true })
   logger.info(`Starting simulation (run: ${runId})`)
 
   if (params) {
@@ -637,7 +652,7 @@ export async function runSimulation(
       params.pair,
       params.startDate,
       params.endDate,
-      `${runFolder}/${params.pair}_${params.interval}_${strategyName}_${isoDay(params.startDate)}_${isoDay(params.endDate)}.json`,
+      `${runFolder}/${params.pair}_${params.interval}_${strategyName}_${dateLabel(params.startDate)}_${dateLabel(params.endDate)}.json`,
       strategyName,
       config,
       strategyConfig,
@@ -669,7 +684,9 @@ export async function runSimulation(
         `Walk-forward enabled: ${(walkForward.trainRatio * 100).toFixed(0)}% train (discarded) / ${((1 - walkForward.trainRatio) * 100).toFixed(0)}% test (kept)`,
       )
       for (const d of effectiveDates) {
-        logger.info(`  Test period: ${isoDay(d.start)} → ${isoDay(d.end)}`)
+        logger.info(
+          `  Test period: ${dateLabel(d.start)} → ${dateLabel(d.end)}`,
+        )
       }
     }
 
@@ -692,12 +709,7 @@ export async function runSimulation(
       for (const pair of symbols) {
         for (const tf of timeframes) {
           for (const dateRange of effectiveDates) {
-            const dataKey = dataFileName(
-              pair,
-              tf,
-              dateRange.start,
-              dateRange.end,
-            )
+            const dataKey = `${pair}_${tf}_${dateLabel(dateRange.start)}_${dateLabel(dateRange.end)}`
             if (!uniqueData.has(dataKey)) {
               uniqueData.set(dataKey, {
                 interval: tf,
@@ -713,7 +725,7 @@ export async function runSimulation(
               startDateIso: dateRange.start.toISOString(),
               endDateIso: dateRange.end.toISOString(),
               strategyName,
-              dbPath: `${runFolder}/${pair}_${tf}_${strategyName}_${isoDay(dateRange.start)}_${isoDay(dateRange.end)}.json`,
+              dbPath: `${runFolder}/${pair}_${tf}_${strategyName}_${dateLabel(dateRange.start)}_${dateLabel(dateRange.end)}.json`,
               stopLossPct: stop_loss_pct,
               trailingStopPct: trailing_stop_pct,
               maxDrawdownPct: max_drawdown_pct,
@@ -731,31 +743,26 @@ export async function runSimulation(
 
     logger.info(`Downloading ${uniqueData.size} unique data files...`)
     const downloadStart = Date.now()
-    const emptyFiles = new Set<string>()
+    const emptyRanges = new Set<string>()
     await Promise.all(
-      Array.from(uniqueData.entries()).map(async ([file, d]) => {
+      Array.from(uniqueData.entries()).map(async ([key, d]) => {
         const candles = await readAndLoadData(
           d.interval,
           d.pair,
           d.start,
           d.end,
-          file,
+          dataFileName(d.pair, d.interval, d.start, d.end),
         )
-        if (candles.length === 0) emptyFiles.add(file)
+        if (candles.length === 0) emptyRanges.add(key)
       }),
     )
-    for (const file of emptyFiles) {
-      logger.warn(`Skipping ${file}: Binance has no candles for this range`)
+    for (const key of emptyRanges) {
+      logger.warn(`Skipping ${key}: Binance has no candles for this range`)
     }
     const runnable = allCombinations.filter(
       (c) =>
-        !emptyFiles.has(
-          dataFileName(
-            c.pair,
-            c.interval,
-            new Date(c.startDateIso),
-            new Date(c.endDateIso),
-          ),
+        !emptyRanges.has(
+          `${c.pair}_${c.interval}_${dateLabel(new Date(c.startDateIso))}_${dateLabel(new Date(c.endDateIso))}`,
         ),
     )
     if (runnable.length === 0) throw new Error('No candles to backtest')

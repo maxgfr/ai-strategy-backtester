@@ -50,6 +50,9 @@ export type DbSchema = {
   historicPosition: LastPosition[]
   position: LastPosition
   initialCapital?: number
+  /** Candles of the range that Binance does not have, out of `expectedCandles` */
+  missingCandles?: number
+  expectedCandles?: number
   hodlAssets?: number
   hodlMoney?: number
   lastPositionMoney?: number

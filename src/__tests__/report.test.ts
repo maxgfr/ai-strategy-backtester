@@ -1,4 +1,10 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
@@ -91,5 +97,61 @@ describe('generateReport', () => {
     expect(result).toContain('reports/')
     expect(result).toMatch(/\.html$/)
     expect(existsSync(result as string)).toBe(true)
+  })
+
+  test('keeps two reports of the same second', async () => {
+    vi.useFakeTimers({ now: new Date(2024, 5, 1), toFake: ['Date'] })
+    try {
+      writeFileSync(
+        resolve(DB_DIR, 'run1', 'BTCUSDT_4h_a_2023-01-01_2024-01-01.json'),
+        JSON.stringify({ lastPositionMoney: 1000 }),
+      )
+      const { generateReport } = await import('../report')
+      const first = generateReport('run1') as string
+      writeFileSync(first, 'mine')
+      const second = generateReport('run1') as string
+      expect(second).not.toBe(first)
+      expect(readFileSync(first, 'utf-8')).toBe('mine')
+      expect(existsSync(second)).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('shows the candles of the range only, and says how many are missing', async () => {
+    const candle = (hour: number) => ({
+      open: 1,
+      high: 1,
+      low: 1,
+      close: 1,
+      volume: 1,
+      time: Date.UTC(2024, 0, 1, hour) / 1000,
+    })
+    writeFileSync(
+      resolve(DATA_DIR, 'BTCUSDT_4h_2024-01-01_2024-01-02.json'),
+      JSON.stringify([0, 4, 8, 12, 20].map(candle)),
+    )
+    writeFileSync(
+      resolve(DB_DIR, 'run1', 'BTCUSDT_4h_a_2024-01-01T1200_2024-01-02.json'),
+      JSON.stringify({
+        lastPositionMoney: 1000,
+        missingCandles: 1,
+        expectedCandles: 3,
+      }),
+    )
+    const { generateReport } = await import('../report')
+    const html = readFileSync(generateReport('run1') as string, 'utf-8')
+    expect(html).toContain('(1 of 3 candles missing)')
+    const [, data] = html.match(/var CANDLE_DATA = (.*);/) ?? []
+    expect(JSON.parse(data)).toEqual({
+      'BTCUSDT_4h_2024-01-01T1200_2024-01-02': [12, 20].map((hour) => [
+        candle(hour).time,
+        1,
+        1,
+        1,
+        1,
+        1,
+      ]),
+    })
   })
 })

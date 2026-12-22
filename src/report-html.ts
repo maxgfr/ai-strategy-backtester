@@ -60,6 +60,9 @@ export type SimulationResult = {
     longProfit?: number
     shortProfit?: number
     totalFundingPaid?: number
+    // Coverage of the date range
+    missingCandles?: number
+    expectedCandles?: number
     // Sensitivity
     feesPerTrade?: number
     totalFeesEstimate?: number
@@ -150,6 +153,15 @@ function categoryBadgeClass(category: 'Long-Only' | 'Shorting'): string {
   return 'cat-long'
 }
 
+/** The dates of a result, and how much of them Binance could not fill. */
+function describeRange(r: SimulationResult): string {
+  const dates = `${r.startDate} \u2192 ${r.endDate}`
+  const { missingCandles, expectedCandles } = r.data
+  return missingCandles
+    ? `${dates} (${missingCandles} of ${expectedCandles} candles missing)`
+    : dates
+}
+
 function formatPF(pf: number | undefined): string {
   if (pf === undefined) return 'N/A'
   if (pf >= 9999) return '\u221E'
@@ -175,7 +187,7 @@ function buildBestCard(
           <div class="best-item"><span class="label">Strategy</span><span class="value">${best.strategy.toUpperCase()}</span></div>
           <div class="best-item"><span class="label">Pair</span><span class="value">${best.pair}</span></div>
           <div class="best-item"><span class="label">Period</span><span class="value">${best.interval}</span></div>
-          <div class="best-item"><span class="label">Dates</span><span class="value">${best.startDate} \u2192 ${best.endDate}</span></div>
+          <div class="best-item"><span class="label">Dates</span><span class="value">${describeRange(best)}</span></div>
           <div class="best-item"><span class="label">Initial Capital</span><span class="value">$${round(best.data.initialCapital ?? 0).toLocaleString()}</span></div>
           <div class="best-item highlight" style="border-color: ${accentColor}"><span class="label">Final Capital</span><span class="value">$${round(best.data.lastPositionMoney ?? 0).toLocaleString()}</span></div>
           <div class="best-item"><span class="label">Strategy Return</span><span class="value ${colorClass(best.data.strategyReturn ?? 0)}">${best.data.strategyReturnPct ?? 'N/A'}</span></div>
@@ -296,6 +308,12 @@ function buildChartScript(
     return result;
   }
 
+  // A closed position is recorded as a sell: what it closes tells which one
+  function tradeLabel(trades, i) {
+    var closesShort = trades[i].type === 'sell' && i > 0 && trades[i - 1].type === 'short';
+    return closesShort ? 'cover' : trades[i].type;
+  }
+
   function findClosestTime(times, target) {
     var closest = times[0];
     for (var i = 1; i < times.length; i++) {
@@ -308,12 +326,6 @@ function buildChartScript(
   function createChart(candles, trades) {
     var container = document.getElementById('chart-container');
     container.innerHTML = '';
-  // A closed position is recorded as a sell: what it closes tells which one
-  function tradeLabel(trades, i) {
-    var closesShort = trades[i].type === 'sell' && i > 0 && trades[i - 1].type === 'short';
-    return closesShort ? 'cover' : trades[i].type;
-  }
-
 
     if (typeof LightweightCharts === 'undefined') {
       container.innerHTML = '<p style="color:#f03e3e;padding:2rem;text-align:center;">Failed to load chart library. Check your internet connection.</p>';
@@ -390,6 +402,7 @@ function buildChartScript(
 
         for (var i = 0; i < trades.length; i++) {
           var trade = trades[i];
+          var label = tradeLabel(trades, i);
           var tradeTime = Math.floor(new Date(trade.date).getTime() / 1000);
           var closest = findClosestTime(candleTimes, tradeTime);
 
@@ -402,7 +415,6 @@ function buildChartScript(
               time: closest,
               position: 'belowBar',
               color: '#40c057',
-          var label = tradeLabel(trades, i);
               shape: 'arrowUp',
               text: 'BUY $' + trade.price.toFixed(2),
             });
@@ -856,7 +868,7 @@ function buildRankingsTable(sorted: SimulationResult[]): string {
           <td>${r.pair}</td>
           <td><span class="category-badge ${categoryBadgeClass(r.category)}">${r.category}</span></td>
           <td>${r.interval}</td>
-          <td>${r.startDate} \u2192 ${r.endDate}</td>
+          <td>${describeRange(r)}</td>
           <td>$${round(r.data.initialCapital ?? 0).toLocaleString()}</td>
           <td>$${round(r.data.lastPositionMoney ?? 0).toLocaleString()}</td>
           <td class="${colorClass(r.data.strategyReturn ?? 0)}">${r.data.strategyReturnPct ?? 'N/A'}</td>
@@ -969,7 +981,7 @@ export function generateHtml(
       strategy: r.strategy.toUpperCase(),
       pair: r.pair,
       interval: r.interval,
-      dates: `${r.startDate} \u2192 ${r.endDate}`,
+      dates: describeRange(r),
       dataKey,
       profit: r.data.strategyReturnPct ?? 'N/A',
       buyAndHold: r.data.buyAndHoldPct ?? 'N/A',

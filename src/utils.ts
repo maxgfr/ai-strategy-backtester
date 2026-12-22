@@ -25,6 +25,48 @@ export const formatDate = (date: Date, withHour = false): string => {
 /** UTC calendar day: Binance candles and configured dates are both UTC. */
 export const isoDay = (date: Date): string => date.toISOString().slice(0, 10)
 
+/**
+ * Name of a date in file names: the UTC day, with the time when it is not
+ * midnight, as in `2024-10-18T1912`. Two different dates never share a label.
+ */
+export const dateLabel = (date: Date): string => {
+  const [day, time] = date.toISOString().split('T')
+  const digits = time.replace(/\D/g, '')
+  return Number(digits) === 0
+    ? day
+    : `${day}T${digits.replace(/(00)?000$/, '')}`
+}
+
+export const DATE_LABEL = String.raw`\d{4}-\d{2}-\d{2}(?:T\d{4,9})?`
+
+export const parseDateLabel = (label: string): Date => {
+  const [day, time = ''] = label.split('T')
+  const t = time.padEnd(9, '0')
+  return new Date(
+    `${day}T${t.slice(0, 2)}:${t.slice(2, 4)}:${t.slice(4, 6)}.${t.slice(6)}Z`,
+  )
+}
+
+/**
+ * Runs `create` with the first free name: `base`, then `base_02`, `base_03`...
+ * `create` must fail with EEXIST when the name is taken, so that two processes
+ * started in the same second never share one.
+ */
+export const createUnique = (
+  base: string,
+  create: (name: string) => void,
+): string => {
+  for (let i = 1; ; i++) {
+    const name = i === 1 ? base : `${base}_${pad2(i)}`
+    try {
+      create(name)
+      return name
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    }
+  }
+}
+
 export const formatTimestamp = (date: Date): string =>
   `${date.getFullYear()}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}_${pad2(date.getHours())}${pad2(date.getMinutes())}${pad2(date.getSeconds())}`
 

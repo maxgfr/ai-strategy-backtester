@@ -36,6 +36,7 @@ process.on('message', (data: WorkerData) => {
     data.strategyName,
     config,
     strategyConfig,
+    false,
   )
     .then(() => {
       process.send?.({ type: 'done' })

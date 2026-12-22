@@ -9,11 +9,18 @@ import {
 } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { dataFileName, selectRange } from './data'
 import { logger } from './logger'
 import type { SimulationResult } from './report-html'
 import { generateHtml } from './report-html'
 import type { CandleStick, DbSchema } from './types'
-import { formatDate, pad2 } from './utils'
+import {
+  createUnique,
+  DATE_LABEL,
+  formatDate,
+  pad2,
+  parseDateLabel,
+} from './utils'
 
 type ParsedFilename = {
   pair: string
@@ -35,9 +42,9 @@ function parseFilename(filename: string): ParsedFilename | null {
   const name = filename.replace('.json', '')
   // Format: PAIR_INTERVAL_STRATEGY_STARTDATE_ENDDATE
   // Strategy names may contain hyphens/underscores, so match dates from the end
-  // Dates are YYYY-MM-DD (with hyphens) or YYYYMMDD (without)
+  // Dates are YYYY-MM-DD, followed by a time when it is not midnight
   const match = name.match(
-    /^([A-Z0-9]+)_(\w+?)_(.+)_(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})$/,
+    new RegExp(`^([A-Z0-9]+)_(\\w+?)_(.+)_(${DATE_LABEL})_(${DATE_LABEL})$`),
   )
   if (!match) return null
 
@@ -61,7 +68,10 @@ function loadResults(dbFolder: string): SimulationResult[] {
     try {
       const raw = readFileSync(resolve(dbFolder, file), 'utf-8')
       const data = JSON.parse(raw) as DbSchema
-      if (data.lastPositionMoney === undefined) continue
+      if (data.lastPositionMoney === undefined) {
+        logger.warn(`Skipping unfinished result: ${file}`)
+        continue
+      }
       results.push({
         ...parsed,
         data,
@@ -76,24 +86,30 @@ function loadResults(dbFolder: string): SimulationResult[] {
 }
 
 function loadCandleData(
-  dataFolder: string,
   results: SimulationResult[],
 ): Record<string, number[][]> {
-  const uniqueKeys = new Set<string>()
-  for (const r of results) {
-    uniqueKeys.add(`${r.pair}_${r.interval}_${r.startDate}_${r.endDate}`)
-  }
-
   const candleData: Record<string, number[][]> = {}
-  for (const key of uniqueKeys) {
-    const filePath = resolve(dataFolder, `${key}.json`)
+  for (const r of results) {
+    const key = `${r.pair}_${r.interval}_${r.startDate}_${r.endDate}`
+    if (key in candleData) continue
+    const start = parseDateLabel(r.startDate)
+    const end = parseDateLabel(r.endDate)
+    const filePath = resolve(
+      process.cwd(),
+      dataFileName(r.pair, r.interval, start, end),
+    )
     if (!existsSync(filePath)) {
       logger.warn(`Candle data not found: ${filePath}`)
       continue
     }
     try {
       const raw = readFileSync(filePath, 'utf-8')
-      const candles = JSON.parse(raw) as CandleStick[]
+      const candles = selectRange(
+        JSON.parse(raw) as CandleStick[],
+        r.interval,
+        start,
+        end,
+      )
 
       const seen = new Set<number>()
       const deduped: number[][] = []
@@ -123,7 +139,7 @@ function buildReportFilename(): string {
   const now = new Date()
   const date = formatDate(now)
   const time = `${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`
-  return `report_${date}_${time}.html`
+  return `report_${date}_${time}`
 }
 
 function findLatestRunFolder(dbRoot: string): string | null {
@@ -146,30 +162,33 @@ export function generateReport(runId?: string): string | null {
     logger.error(`Run folder not found: ${dbFolder}`)
     return null
   }
-  const dataFolder = resolve(process.cwd(), 'data')
   const outputDir = resolve(process.cwd(), 'reports')
-  const outputPath = resolve(outputDir, buildReportFilename())
   logger.info(`Using run: ${resolvedRunId}`)
 
   logger.info('Loading simulation results...')
   const results = loadResults(dbFolder)
 
   if (results.length === 0) {
-    logger.error('No simulation results found in db/. Run pnpm backtest first.')
+    logger.error(
+      `No simulation results found in db/${resolvedRunId}. Run pnpm backtest first.`,
+    )
     return null
   }
 
   logger.info(`Found ${results.length} simulation results`)
 
   logger.info('Loading candle data for charts...')
-  const candleData = loadCandleData(dataFolder, results)
+  const candleData = loadCandleData(results)
   logger.info(
     `Loaded ${Object.keys(candleData).length} candle datasets for charts`,
   )
 
   mkdirSync(outputDir, { recursive: true })
   const html = generateHtml(results, candleData)
-  writeFileSync(outputPath, html)
+  const name = createUnique(buildReportFilename(), (name) =>
+    writeFileSync(resolve(outputDir, `${name}.html`), html, { flag: 'wx' }),
+  )
+  const outputPath = resolve(outputDir, `${name}.html`)
   logger.info(`Report generated: ${outputPath}`)
   return outputPath
 }
@@ -181,8 +200,15 @@ const isDirectExecution =
     fileURLToPath(import.meta.url).replace(/\.ts$/, '')
 
 if (isDirectExecution) {
+  const [argument] = process.argv.slice(2)
+  if (argument !== undefined) {
+    logger.error(`Unexpected "${argument}": this command takes no argument`)
+    process.exit(2)
+  }
   const reportPath = generateReport()
   if (reportPath) {
     exec(`open "${reportPath}"`)
+  } else {
+    process.exitCode = 1
   }
 }
