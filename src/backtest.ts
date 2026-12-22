@@ -25,22 +25,32 @@ if (configFlagIndex !== -1) {
   args.splice(configFlagIndex, 2)
 }
 
-const [pair, interval, startDateStr, endDateStr, strategy] = args
+const USAGE =
+  'Usage: pnpm backtest [pair interval startDate endDate [strategy]] [--config path] [--report]'
 
-function fail(message: string): never {
+function fail(message: string, code = 1): never {
   logger.error(message)
-  process.exit(1)
+  process.exit(code)
 }
+
+// A mistake in the command must not silently start the full matrix
+if (configFlagIndex !== -1 && (!configPath || configPath.startsWith('--'))) {
+  fail(`--config needs the path of a file. ${USAGE}`, 2)
+}
+const unknown = args.find((arg) => arg.startsWith('--')) ?? args[5]
+if (unknown !== undefined) fail(`Unexpected "${unknown}". ${USAGE}`, 2)
+
+const [pair, interval, startDateStr, endDateStr, strategy] = args
 
 function parseTarget(): SimulationParams | undefined {
   if (args.length === 0) return undefined
-  // A partial target must not silently start the full matrix
   if (!pair || !interval || !startDateStr || !endDateStr) {
-    fail('Usage: pnpm backtest [pair interval startDate endDate [strategy]]')
+    fail(USAGE, 2)
   }
   if (!(interval in TIMEFRAME_MINUTES)) {
     fail(
       `Unknown interval "${interval}". Use one of: ${Object.keys(TIMEFRAME_MINUTES).join(', ')}`,
+      2,
     )
   }
   const startDate = new Date(startDateStr)
@@ -48,6 +58,7 @@ function parseTarget(): SimulationParams | undefined {
   if (!(startDate.getTime() < endDate.getTime())) {
     fail(
       `Invalid date range: "${startDateStr}" to "${endDateStr}". Use YYYY-MM-DD, start before end`,
+      2,
     )
   }
   return {
@@ -72,6 +83,8 @@ const reportPath = generateReport(runId)
 const reportElapsed = ((Date.now() - reportStart) / 1000).toFixed(1)
 if (reportPath) {
   logger.info(`Report generated in ${reportElapsed}s`)
+} else {
+  process.exitCode = 1
 }
 
 const totalElapsed = ((Date.now() - totalStart) / 1000).toFixed(1)
