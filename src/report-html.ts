@@ -308,6 +308,12 @@ function buildChartScript(
   function createChart(candles, trades) {
     var container = document.getElementById('chart-container');
     container.innerHTML = '';
+  // A closed position is recorded as a sell: what it closes tells which one
+  function tradeLabel(trades, i) {
+    var closesShort = trades[i].type === 'sell' && i > 0 && trades[i - 1].type === 'short';
+    return closesShort ? 'cover' : trades[i].type;
+  }
+
 
     if (typeof LightweightCharts === 'undefined') {
       container.innerHTML = '<p style="color:#f03e3e;padding:2rem;text-align:center;">Failed to load chart library. Check your internet connection.</p>';
@@ -391,15 +397,16 @@ function buildChartScript(
           if (trade.tradeProfit != null) {
             pText = ' (' + (trade.tradeProfit > 0 ? '+' : '') + '$' + trade.tradeProfit.toFixed(0) + ')';
           }
-          if (trade.type === 'buy') {
+          if (label === 'buy') {
             markers.push({
               time: closest,
               position: 'belowBar',
               color: '#40c057',
+          var label = tradeLabel(trades, i);
               shape: 'arrowUp',
               text: 'BUY $' + trade.price.toFixed(2),
             });
-          } else if (trade.type === 'short') {
+          } else if (label === 'short') {
             markers.push({
               time: closest,
               position: 'aboveBar',
@@ -407,7 +414,7 @@ function buildChartScript(
               shape: 'arrowDown',
               text: 'SHORT $' + trade.price.toFixed(2),
             });
-          } else if (trade.type === 'sell') {
+          } else if (label === 'sell') {
             markers.push({
               time: closest,
               position: 'aboveBar',
@@ -495,7 +502,7 @@ function buildChartScript(
       html += '<tr>' +
         '<td>' + (i + 1) + '</td>' +
         '<td>' + date + '</td>' +
-        '<td class="' + typeClass + '">' + t.type.toUpperCase() + '</td>' +
+        '<td class="' + typeClass + '">' + tradeLabel(trades, i).toUpperCase() + '</td>' +
         '<td>$' + t.price.toFixed(2) + '</td>' +
         '<td>$' + (t.capital + (t.reserve || 0)).toFixed(2) + '</td>' +
         '<td>' + (t.assets ? t.assets.toFixed(4) : '0') + '</td>' +
