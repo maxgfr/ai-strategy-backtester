@@ -11,7 +11,7 @@ export function rvi(
   const results: Array<{ rvi: number; signal: number }> = []
 
   if (candles.length < 4) {
-    return candles.map(() => ({ rvi: 0, signal: 0 }))
+    return candles.map(() => ({ rvi: Number.NaN, signal: Number.NaN }))
   }
 
   // Compute smoothed numerator and denominator at each bar
@@ -37,7 +37,7 @@ export function rvi(
   }
 
   // RVI = SMA(period, smoothNum) / SMA(period, smoothDen)
-  const rviValues: number[] = new Array(candles.length).fill(0)
+  const rviValues: number[] = new Array(candles.length).fill(Number.NaN)
 
   for (let i = period + 2; i < candles.length; i++) {
     let numSum = 0
@@ -52,7 +52,7 @@ export function rvi(
   // Signal = symmetric weighted average of RVI (1, 2, 2, 1) / 6
   for (let i = 0; i < candles.length; i++) {
     if (i < period + 5) {
-      results.push({ rvi: rviValues[i], signal: 0 })
+      results.push({ rvi: rviValues[i], signal: Number.NaN })
     } else {
       const signal =
         (rviValues[i] +

@@ -23,7 +23,9 @@ describe('ultimateOscillator', () => {
 
   it('values are between 0 and 100', () => {
     const result = ultimateOscillator(candles)
-    for (const v of result) {
+    // Not computable yet: NaN, so that no condition can match
+    expect(result.slice(0, 28).every(Number.isNaN)).toBe(true)
+    for (const v of result.slice(28)) {
       expect(v).toBeGreaterThanOrEqual(0)
       expect(v).toBeLessThanOrEqual(100)
     }

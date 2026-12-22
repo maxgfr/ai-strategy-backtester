@@ -23,7 +23,7 @@ describe('emv', () => {
 
   it('produces non-zero values after warmup', () => {
     const result = emv(candles)
-    const nonZero = result.filter((v) => v !== 0)
+    const nonZero = result.filter((v) => Math.abs(v) > 0)
     expect(nonZero.length).toBeGreaterThan(0)
   })
 

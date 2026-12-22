@@ -4,7 +4,7 @@ import type { CandleStick } from '../types'
 // CI = 100 × log10(Σ ATR(1) over period / (highest high - lowest low)) / log10(period)
 // Range: 0-100. > 61.8 = choppy/ranging, < 38.2 = trending.
 export function choppinessIndex(candles: CandleStick[], period = 14): number[] {
-  const results: number[] = new Array(candles.length).fill(0)
+  const results: number[] = new Array(candles.length).fill(Number.NaN)
   const logPeriod = Math.log10(period)
 
   for (let i = period; i < candles.length; i++) {

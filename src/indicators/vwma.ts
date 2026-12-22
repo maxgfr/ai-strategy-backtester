@@ -5,7 +5,7 @@ import type { CandleStick } from '../types'
 // Like SMA but gives more weight to high-volume bars.
 // Price above VWMA with rising volume = bullish confirmation.
 export function vwma(candles: CandleStick[], period = 20): number[] {
-  const results: number[] = new Array(candles.length).fill(0)
+  const results: number[] = new Array(candles.length).fill(Number.NaN)
 
   for (let i = period - 1; i < candles.length; i++) {
     let sumCV = 0

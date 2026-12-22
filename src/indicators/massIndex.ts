@@ -10,7 +10,7 @@ export function massIndex(
   emaPeriod = 9,
   sumPeriod = 25,
 ): number[] {
-  const results: number[] = new Array(candles.length).fill(0)
+  const results: number[] = new Array(candles.length).fill(Number.NaN)
 
   const singleEma = EMA({ candles: [], period: emaPeriod })
   const doubleEma = EMA({ candles: [], period: emaPeriod })
@@ -23,7 +23,8 @@ export function massIndex(
     if (!single) continue
 
     const double = doubleEma.update({ time: i, close: single.value })
-    if (!double || double.value === 0) {
+    if (!double) continue
+    if (double.value === 0) {
       ratios.push(0)
       continue
     }

@@ -7,7 +7,7 @@ import { SMA } from './primitives/sma'
 //   box_ratio = (volume / 10000) / (high - low)
 // Smoothed with SMA. Positive = easy upward movement, negative = easy downward.
 export function emv(candles: CandleStick[], period = 14): number[] {
-  const results: number[] = new Array(candles.length).fill(0)
+  const results: number[] = new Array(candles.length).fill(Number.NaN)
   if (candles.length < 2) return results
 
   const sma = SMA({ candles: [], period })

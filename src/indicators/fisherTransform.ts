@@ -22,7 +22,7 @@ export function fisherTransform(
     if (lows.length > period) lows.shift()
 
     if (highs.length < period) {
-      results.push({ fisher: 0, signal: 0 })
+      results.push({ fisher: Number.NaN, signal: Number.NaN })
       continue
     }
 

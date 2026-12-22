@@ -31,7 +31,7 @@ describe('rvi', () => {
 
   it('produces non-zero values after warmup', () => {
     const result = rvi(candles)
-    const nonZero = result.filter((r) => r.rvi !== 0)
+    const nonZero = result.filter((r) => Math.abs(r.rvi) > 0)
     expect(nonZero.length).toBeGreaterThan(0)
   })
 })

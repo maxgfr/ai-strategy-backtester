@@ -7,7 +7,7 @@ export function linearRegressionSlope(
   candles: CandleStick[],
   period = 14,
 ): number[] {
-  const results: number[] = new Array(candles.length).fill(0)
+  const results: number[] = new Array(candles.length).fill(Number.NaN)
 
   // Precompute sum of x indices (0..period-1) — constant for all windows
   // sumX = period*(period-1)/2, sumX2 = period*(period-1)*(2*period-1)/6

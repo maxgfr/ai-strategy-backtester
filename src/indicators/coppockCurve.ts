@@ -11,7 +11,7 @@ export function coppockCurve(
   rocPeriod2 = 11,
   wmaPeriod = 10,
 ): number[] {
-  const results: number[] = new Array(candles.length).fill(0)
+  const results: number[] = new Array(candles.length).fill(Number.NaN)
   const maxRoc = Math.max(rocPeriod1, rocPeriod2)
 
   if (candles.length <= maxRoc) return results

@@ -6,7 +6,7 @@ import { EMA } from './ema'
 // Combines price movement with volume to measure the power behind a move.
 // Positive = bulls in control, negative = bears in control.
 export function forceIndex(candles: CandleStick[], period = 13): number[] {
-  const results: number[] = new Array(candles.length).fill(0)
+  const results: number[] = new Array(candles.length).fill(Number.NaN)
   if (candles.length < 2) return results
 
   const ema = EMA({ candles: [], period })

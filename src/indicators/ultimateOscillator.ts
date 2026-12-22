@@ -9,7 +9,7 @@ export function ultimateOscillator(
   period2 = 14,
   period3 = 28,
 ): number[] {
-  const results: number[] = new Array(candles.length).fill(0)
+  const results: number[] = new Array(candles.length).fill(Number.NaN)
   const maxPeriod = Math.max(period1, period2, period3)
 
   if (candles.length < 2) return results

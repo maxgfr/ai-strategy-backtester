@@ -30,7 +30,9 @@ describe('choppinessIndex', () => {
       volume: 1000,
     }))
     const result = choppinessIndex(candles)
-    for (const v of result) {
+    // Not computable yet: NaN, so that no condition can match
+    expect(result.slice(0, 14).every(Number.isNaN)).toBe(true)
+    for (const v of result.slice(14)) {
       expect(v).toBeGreaterThanOrEqual(0)
       expect(v).toBeLessThanOrEqual(100)
     }

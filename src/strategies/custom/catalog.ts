@@ -125,7 +125,7 @@ function volumeSmaWrapper(
   const results: number[] = []
   for (const vc of volumeCandles) {
     const r = sma.update(vc)
-    results.push(r ? r.value : 0)
+    results.push(r ? r.value : Number.NaN)
   }
   return results
 }
@@ -149,7 +149,12 @@ function bollingerBandsObjectWrapper(
     const basis = sma.update(candle)
     const sd = stdev.update(candle)
     if (!basis || !sd) {
-      results.push({ upper: 0, middle: 0, lower: 0, bbr: 0 })
+      results.push({
+        upper: Number.NaN,
+        middle: Number.NaN,
+        lower: Number.NaN,
+        bbr: Number.NaN,
+      })
       continue
     }
     const dev = stdDevMultiplier * sd.value
@@ -174,18 +179,18 @@ function atrRatioWrapper(
   for (const c of candles) {
     const atrResult = atr.update(c)
     if (!atrResult) {
-      results.push(0)
+      results.push(Number.NaN)
       continue
     }
     const smaResult = atrSma.update({
       time: atrResult.time,
       close: atrResult.value,
     })
-    if (!smaResult || smaResult.value === 0) {
-      results.push(0)
+    if (!smaResult) {
+      results.push(Number.NaN)
       continue
     }
-    results.push(atrResult.value / smaResult.value)
+    results.push(smaResult.value === 0 ? 0 : atrResult.value / smaResult.value)
   }
   return results
 }

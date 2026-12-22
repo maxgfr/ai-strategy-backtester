@@ -31,7 +31,7 @@ describe('fisherTransform', () => {
 
   it('produces non-zero values after warmup', () => {
     const result = fisherTransform(candles)
-    const nonZero = result.filter((r) => r.fisher !== 0)
+    const nonZero = result.filter((r) => Math.abs(r.fisher) > 0)
     expect(nonZero.length).toBeGreaterThan(0)
   })
 })

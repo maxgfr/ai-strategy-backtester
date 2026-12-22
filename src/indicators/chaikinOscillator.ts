@@ -16,7 +16,7 @@ export function chaikinOscillator(
   const fastEma = EMA({ candles: [], period: fastPeriod })
   const slowEma = EMA({ candles: [], period: slowPeriod })
 
-  const results: number[] = new Array(candles.length).fill(0)
+  const results: number[] = new Array(candles.length).fill(Number.NaN)
 
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i]
