@@ -22,6 +22,8 @@ export function PSAR({
   let up = true
   let prevLow: number | undefined
   let prevHigh: number | undefined
+  let beforeLow: number | undefined
+  let beforeHigh: number | undefined
   let prevSar: number | undefined
 
   let isFirst = true
@@ -34,6 +36,8 @@ export function PSAR({
     up: boolean
     prevLow: number | undefined
     prevHigh: number | undefined
+    beforeLow: number | undefined
+    beforeHigh: number | undefined
     prevSar: number | undefined
     isFirst: boolean
   }
@@ -46,14 +50,26 @@ export function PSAR({
       up,
       prevLow,
       prevHigh,
+      beforeLow,
+      beforeHigh,
       prevSar,
       isFirst,
     }
   }
 
   function restoreSnapshot() {
-    ;({ sar, extreme, accel, up, prevLow, prevHigh, prevSar, isFirst } =
-      snapshot)
+    ;({
+      sar,
+      extreme,
+      accel,
+      up,
+      prevLow,
+      prevHigh,
+      beforeLow,
+      beforeHigh,
+      prevSar,
+      isFirst,
+    } = snapshot)
   }
 
   function calculate(candle: Candle): PSARResultItem | undefined {
@@ -75,14 +91,16 @@ export function PSAR({
     } else {
       sar = sar + accel * (extreme - sar)
 
+      // The stop stays out of the two candles before, never out of this one:
+      // a price that passes it is what reverses the trend
       if (up) {
-        sar = Math.min(sar, prevLow ?? low, low)
+        sar = Math.min(sar, prevLow ?? low, beforeLow ?? prevLow ?? low)
         if (high > extreme) {
           extreme = high
           accel = Math.min(accel + step, max)
         }
       } else {
-        sar = Math.max(sar, prevHigh ?? high, high)
+        sar = Math.max(sar, prevHigh ?? high, beforeHigh ?? prevHigh ?? high)
         if (low < extreme) {
           extreme = low
           accel = Math.min(accel + step, max)
@@ -98,6 +116,8 @@ export function PSAR({
     }
 
     prevSar = sar
+    beforeHigh = prevHigh
+    beforeLow = prevLow
     prevHigh = high
     prevLow = low
 
