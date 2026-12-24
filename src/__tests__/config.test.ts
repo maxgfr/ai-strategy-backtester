@@ -160,6 +160,37 @@ describe('loadConfig', () => {
     expect(config.strategies.pmax.trailing_stop_pct).toBe(0.15)
   })
 
+  const minimal = (changes: Record<string, unknown>) => {
+    const configPath = resolve(TMP, 'minimal.json')
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        fees: 0.001,
+        initialCapital: 10000,
+        symbols: ['ETHUSDT'],
+        dates: [{ start: '2023-01-01', end: '2024-01-01' }],
+        strategies: { supertrend: { timeframes: ['4h'] } },
+        ...changes,
+      }),
+    )
+    return loadConfig(configPath)
+  }
+
+  test('writes symbols in capitals, as Binance and the report do', () => {
+    expect(minimal({ symbols: ['ethusdt'] }).symbols).toEqual(['ETHUSDT'])
+  })
+
+  test.each([
+    '2025-02-29',
+    '2025-04-31',
+    '2025-13-01',
+    'yesterday',
+  ])('refuses the date %s', (date) => {
+    expect(() =>
+      minimal({ dates: [{ start: '2025-01-01', end: date }] }),
+    ).toThrow(`Invalid date "${date}"`)
+  })
+
   test('throws when strategy has no timeframes and no defaults', () => {
     const configPath = resolve(TMP, 'no-tf.json')
     writeFileSync(

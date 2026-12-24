@@ -120,7 +120,7 @@ export function loadConfig(path?: string): AppConfig {
     fundingRate: raw.fundingRate ?? 0,
     slippage: raw.slippage ?? 0,
     initialCapital: raw.initialCapital,
-    symbols: raw.symbols,
+    symbols: raw.symbols.map((symbol) => symbol.toUpperCase()),
     dates,
     defaults: defaults as Partial<StrategyConfig> | undefined,
     strategies,
