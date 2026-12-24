@@ -4,6 +4,7 @@ import type { ZodError } from 'zod'
 import { RawConfigSchema } from './schemas/config'
 import { TIMEFRAME_MINUTES } from './timeframes'
 import type { BinanceInterval, DbSchema } from './types'
+import { parseDate } from './utils'
 
 export type DateRange = {
   readonly start: Date
@@ -64,7 +65,10 @@ function formatZodError(error: ZodError): string {
 }
 
 function resolveDate(value: string): Date {
-  return value === 'now' ? new Date() : new Date(value)
+  if (value === 'now') return new Date()
+  const date = parseDate(value)
+  if (Number.isNaN(date.getTime())) throw new Error(`Invalid date "${value}"`)
+  return date
 }
 
 export function loadConfig(path?: string): AppConfig {

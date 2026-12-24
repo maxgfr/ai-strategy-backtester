@@ -162,6 +162,10 @@ describe('command line', () => {
       args: ['BTCUSDT', '4h', '2024-01-01', '2024-01-02', 'always', 'more'],
       message: 'Unexpected "more"',
     },
+    {
+      args: ['BTCUSDT', '4h', '2025-02-29', '2025-03-02', 'always'],
+      message: 'Invalid date range: "2025-02-29"',
+    },
   ])('refuses $args before it starts anything', async ({ args, message }) => {
     const { code, output } = await run('backtest.ts', args)
     expect(output).toContain(message)

@@ -5,6 +5,7 @@ import { generateReport } from './report'
 import { runSimulation, type SimulationParams } from './simulation'
 import { TIMEFRAME_MINUTES } from './timeframes'
 import type { BinanceInterval } from './types'
+import { parseDate } from './utils'
 
 // Usage: pnpm backtest [pair] [interval] [startDate] [endDate] [strategy] [--config path]
 // Example: pnpm backtest BTCUSDT 4h 2020-01-09 2021-01-12 pmax
@@ -53,8 +54,8 @@ function parseTarget(): SimulationParams | undefined {
       2,
     )
   }
-  const startDate = new Date(startDateStr)
-  const endDate = new Date(endDateStr)
+  const startDate = parseDate(startDateStr)
+  const endDate = parseDate(endDateStr)
   if (!(startDate.getTime() < endDate.getTime())) {
     fail(
       `Invalid date range: "${startDateStr}" to "${endDateStr}". Use YYYY-MM-DD, start before end`,

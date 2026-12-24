@@ -22,6 +22,15 @@ export const formatDate = (date: Date, withHour = false): string => {
     : `${year}-${month}-${day}`
 }
 
+/** `new Date` takes 2025-02-29 for the first of March: here it is invalid. */
+export const parseDate = (value: string): Date => {
+  const day = /^\d{4}-\d{2}-\d{2}/.exec(value)?.[0]
+  const exists =
+    day === undefined ||
+    new Date(`${day}T00:00:00Z`).getUTCDate() === +day.slice(8)
+  return new Date(exists ? value : Number.NaN)
+}
+
 /** UTC calendar day: Binance candles and configured dates are both UTC. */
 export const isoDay = (date: Date): string => date.toISOString().slice(0, 10)
 
