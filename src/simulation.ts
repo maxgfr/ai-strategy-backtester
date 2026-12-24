@@ -382,6 +382,7 @@ export function runBacktest(
     if (pending === 'buy' || pending === 'short') {
       open(pending, candle.open, date)
     } else if (pending !== null) {
+      trackExcursion(db.get('position'), candle.open)
       close(candle.open, date)
     }
     pending = null

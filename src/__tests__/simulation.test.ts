@@ -338,6 +338,17 @@ describe('intra-candle MAE/MFE tracking', () => {
     ).toEqual({ avgMAE: -8, avgMFE: 8 })
   })
 
+  test('a sale at the next open counts that opening price', () => {
+    // Bought at 100, sold by a signal at an open of 140, then of 60
+    const sold = (open: number) =>
+      simulate([{ close: 100 }, { close: 100 }, { open, close: 100 }], {
+        0: 'buy',
+        1: 'sell',
+      })
+    expect(sold(140)).toMatchObject({ avgMAE: 0, avgMFE: 40 })
+    expect(sold(60)).toMatchObject({ avgMAE: -40, avgMFE: 0 })
+  })
+
   test('short MAE uses candle.high (adverse), MFE uses candle.low (favorable)', () => {
     // (1000 - 1080) / 1000 and (1000 - 900) / 1000
     expect(excursions('short', { low: 900, high: 1080, close: 1000 })).toEqual({
