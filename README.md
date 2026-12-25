@@ -266,3 +266,7 @@ pnpm typecheck         # TypeScript type check
 Not modelled: order book depth, maintenance margin (liquidation happens when the margin reaches zero), exchange price filters and minimum order sizes.
 
 See `AGENTS.md` for full architecture reference and AI assistance guidelines.
+
+## License
+
+[MIT](LICENSE)
